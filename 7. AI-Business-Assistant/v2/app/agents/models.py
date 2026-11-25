@@ -6,7 +6,7 @@ Specifications:
 """
 
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -95,6 +95,7 @@ class Answer(BaseModel):
 
     summary: str
     figures: list[Figure] = Field(default_factory=list)
+    table: list[dict[str, Any]] = Field(default_factory=list)
     explanation: Explanation | None = None
     trend: Trend | None = None
     advice: list[Advice] = Field(default_factory=list)

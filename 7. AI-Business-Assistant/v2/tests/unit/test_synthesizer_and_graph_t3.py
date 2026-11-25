@@ -7,9 +7,12 @@ Specifications:
 """
 
 from datetime import date
+from decimal import Decimal
+import json
 from typing import Any
 import pytest
 
+from app.agents.explainer import run_explainer
 from app.agents.models import Answer, Figure
 from app.agents.synthesizer import (
     create_clarify_node,
@@ -239,3 +242,133 @@ def test_classify_intent_heuristic_rules():
 
     # 4. Default to sql_only
     assert classify_intent_heuristic("Dư nợ ngắn hạn hiện tại là bao nhiêu?") == "sql_only"
+
+
+def test_synthesizer_multirow_top_n_populates_table_and_passes_grounding():
+    """Task 3: Multi-row Top-N inventory populates answer.table with JSON-safe primitives,
+    formats Vietnamese ranking summary, and passes M-08 numerical grounding.
+    """
+    state: ChatState = {
+        "request_id": "req-topn-inv",
+        "data_profile": "real",
+        "sql": {
+            "sql": (
+                "SELECT product_code, product_name, as_of_date, unit, "
+                "SUM(quantity) AS quantity, SUM(total_value) AS total_value "
+                "FROM ai_views.ai_v_ton_kho WHERE record_type = 'balance' "
+                "GROUP BY product_code, product_name, as_of_date, unit "
+                "ORDER BY total_value DESC NULLS LAST LIMIT 10"
+            ),
+            "columns": ["product_code", "product_name", "as_of_date", "unit", "quantity", "total_value"],
+            "rows": [
+                {
+                    "product_code": "MDF-18",
+                    "product_name": "Ván MDF 18mm",
+                    "as_of_date": date(2026, 7, 31),
+                    "unit": "Tấm",
+                    "quantity": Decimal("1200"),
+                    "total_value": Decimal("5400000000"),
+                },
+                {
+                    "product_code": "MFC-18",
+                    "product_name": "Ván MFC 18mm",
+                    "as_of_date": date(2026, 7, 31),
+                    "unit": "Tấm",
+                    "quantity": Decimal("850"),
+                    "total_value": Decimal("3200000000"),
+                },
+                {
+                    "product_code": "GGT-15",
+                    "product_name": "Gỗ ghép thanh 15mm",
+                    "as_of_date": date(2026, 7, 31),
+                    "unit": "Tấm",
+                    "quantity": Decimal("400"),
+                    "total_value": Decimal("1500000000"),
+                },
+            ],
+            "row_count": 3,
+            "status": "ok",
+            "confidence": 0.90,
+            "source_query_id": "sql-topn-01",
+        },
+        "kpi_keys": [],
+        "warnings": [],
+        "errors": [],
+        "trace": [],
+    }
+
+    # Test deterministic synthesis
+    answer, warnings = run_synthesizer(state)
+    assert len(answer.table) == 3
+    # Verify JSON-safe primitives (Decimal -> float, date -> str)
+    json.dumps(answer.table)
+    assert isinstance(answer.table[0]["total_value"], float)
+    assert answer.table[0]["total_value"] == 5400000000.0
+    assert answer.table[0]["as_of_date"] == "2026-07-31"
+
+    # Verify summary lists top items & row count
+    assert "3 dòng" in answer.summary
+    assert "Ván MDF 18mm" in answer.summary
+    assert "Ván MFC 18mm" in answer.summary
+    assert "Gỗ ghép thanh 15mm" in answer.summary
+    assert "31/07/2026" in answer.summary
+
+    # Verify top-row figures have distinct entity labels
+    assert len(answer.figures) >= 1
+    assert any("Ván MDF 18mm" in fig.name for fig in answer.figures)
+
+    # Verify M-08 grounding with an LLM client citing Decimal-sourced values
+    grounded_llm = MockTextLLMClient(
+        "Kết quả gồm 3 dòng: 1. Ván MDF 18mm đạt 5,40 tỷ VNĐ; 2. Ván MFC 18mm đạt 3,20 tỷ VNĐ."
+    )
+    llm_answer, llm_warnings = run_synthesizer(state, llm_client=grounded_llm)
+    assert "UNGROUNDED_NUMBER" not in llm_warnings
+    assert "UNGROUNDED_NUMBER" not in llm_answer.warnings
+    assert "5,40 tỷ" in llm_answer.summary
+
+
+def test_synthesizer_single_row_leaves_table_empty():
+    """Task 3: Single-row scalar input keeps answer.table == [] and existing summary format."""
+    state: ChatState = {
+        "request_id": "req-scalar-01",
+        "data_profile": "real",
+        "sql": {
+            "sql": "SELECT du_no_ngan_han FROM ai_views.ai_v_no_vay",
+            "columns": ["du_no_ngan_han"],
+            "rows": [{"du_no_ngan_han": 236065233815.0}],
+            "row_count": 1,
+            "status": "ok",
+            "confidence": 0.95,
+            "source_query_id": "sql-scalar-01",
+        },
+        "kpi_keys": ["du_no_ngan_han"],
+        "warnings": [],
+        "errors": [],
+        "trace": [],
+    }
+
+    answer, _ = run_synthesizer(state)
+    assert answer.table == []
+    assert "31/07/2026" in answer.summary
+    assert "Dư nợ ngắn hạn" in answer.summary
+
+
+def test_explainer_multirow_breakdown_describes_dimension():
+    """Task 3: Explainer describes breakdown/ranking dimension for GROUP BY multi-row results."""
+    sql_state = {
+        "sql": (
+            "SELECT product_code, product_name, SUM(total_value) AS total_value "
+            "FROM ai_views.ai_v_ton_kho WHERE record_type = 'balance' "
+            "GROUP BY product_code, product_name ORDER BY total_value DESC LIMIT 10"
+        ),
+        "rows": [
+            {"product_code": "MDF-18", "product_name": "Ván MDF 18mm", "total_value": Decimal("5400000000")},
+            {"product_code": "MFC-18", "product_name": "Ván MFC 18mm", "total_value": Decimal("3200000000")},
+        ],
+        "source_query_id": "sql-exp-01",
+    }
+    explanation, warnings = run_explainer(kpi_keys=["gia_tri_hang_ton_kho"], sql_state=sql_state)
+    assert explanation is not None
+    assert "theo mã hàng / sản phẩm" in explanation.narrative
+    assert "2 dòng" in explanation.narrative
+    assert "UNGROUNDED_NUMBER" not in warnings

@@ -7,7 +7,8 @@ Specifications:
 - Review Focus #2: LangGraph node isolation
 """
 
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Callable
 
 from app.agents.explainer import format_metric_value
@@ -17,6 +18,136 @@ from app.agents.models import Advice, Answer, Explanation, Figure, Source, Trend
 from app.core.config import Settings, get_settings
 from app.knowledge.loader import get_kpi
 from app.orchestration.state import ChatState
+
+
+_METRIC_COLUMN_LABELS: dict[str, tuple[str, str]] = {
+    "chenh_lech_phai_thu_phai_tra": ("Chênh lệch (Phải thu - Phải trả)", "VNĐ"),
+    "total_value": ("Giá trị tồn kho", "VNĐ"),
+    "gia_tri_phai_thu": ("Giá trị phải thu", "VNĐ"),
+    "gia_tri_phai_tra": ("Giá trị phải trả", "VNĐ"),
+    "du_no_goc": ("Dư nợ gốc", "VNĐ"),
+    "han_muc_duoc_cap": ("Hạn mức được cấp", "VNĐ"),
+    "tong_tien_gui": ("Tổng tiền gửi", "VNĐ"),
+    "ending_debit_balance": ("Số dư nợ cuối kỳ", "VNĐ"),
+    "ending_credit_balance": ("Số dư có cuối kỳ", "VNĐ"),
+    "remaining_principal": ("Dư nợ gốc còn lại", "VNĐ"),
+    "deposit_amount": ("Số tiền gửi", "VNĐ"),
+    "remaining_value": ("Giá trị còn lại", "VNĐ"),
+    "quantity": ("Số lượng", ""),
+    "sku_count": ("Số mã hàng", "mã"),
+    "so_hop_dong": ("Số hợp đồng", "hợp đồng"),
+    "max_overdue_days": ("Số ngày quá hạn tối đa", "ngày"),
+}
+
+_LABEL_COLUMN_PRIORITY: tuple[str, ...] = (
+    "product_name",
+    "partner_name",
+    "warehouse_name",
+    "bank_name",
+    "product_code",
+    "partner_code",
+    "warehouse_code",
+    "contract_no",
+    "passbook_no",
+)
+
+_PRIMARY_METRIC_PRIORITY: tuple[str, ...] = (
+    "total_value",
+    "gia_tri_phai_thu",
+    "gia_tri_phai_tra",
+    "du_no_goc",
+    "tong_tien_gui",
+    "han_muc_duoc_cap",
+    "ending_debit_balance",
+    "ending_credit_balance",
+    "remaining_principal",
+    "deposit_amount",
+    "remaining_value",
+    "quantity",
+)
+
+
+def _normalize_cell_value(val: Any) -> Any:
+    """Convert SQLAlchemy/Python types into JSON-safe primitives."""
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, (str, int, float)):
+        return val
+    return str(val)
+
+
+def _normalize_table_rows(rows: list[dict[str, Any]], max_rows: int = 50) -> list[dict[str, Any]]:
+    """Normalize SQL result rows into JSON-safe dicts capped at max_rows."""
+    normalized: list[dict[str, Any]] = []
+    for row in rows[:max_rows]:
+        if isinstance(row, dict):
+            normalized.append({k: _normalize_cell_value(v) for k, v in row.items()})
+    return normalized
+
+
+def _extract_row_label(row: dict[str, Any]) -> str:
+    """Extract a human-readable entity label from a multi-row result dict."""
+    for col in _LABEL_COLUMN_PRIORITY:
+        val = row.get(col)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for col, val in row.items():
+        if (
+            isinstance(val, str)
+            and val.strip()
+            and col not in ("record_type", "rn", "account_no", "unit", "as_of_date")
+        ):
+            return val.strip()
+    return ""
+
+
+def _resolve_metric_meta(
+    col: str,
+    row: dict[str, Any],
+    kpi_keys: list[str],
+) -> tuple[str, str]:
+    """Resolve display name and unit for a numeric SQL column."""
+    try:
+        kpi_def = get_kpi(col)
+        return kpi_def.ten, kpi_def.don_vi
+    except Exception:
+        pass
+
+    if kpi_keys and len(row) == 1:
+        try:
+            kpi_def = get_kpi(kpi_keys[0])
+            return kpi_def.ten, kpi_def.don_vi
+        except Exception:
+            pass
+
+    if col in _METRIC_COLUMN_LABELS:
+        name, unit = _METRIC_COLUMN_LABELS[col]
+        if col == "quantity" and isinstance(row.get("unit"), str) and row["unit"].strip():
+            unit = row["unit"].strip()
+        return name, unit
+
+    return col.replace("_", " ").title(), ""
+
+
+def _pick_primary_metric_col(row: dict[str, Any], sql_str: str | None) -> str | None:
+    """Pick the primary numeric metric column for multi-row ranking summaries."""
+    sql_upper = (sql_str or "").upper()
+    if "ORDER BY QUANTITY" in sql_upper and isinstance(row.get("quantity"), (int, float)) and not isinstance(row.get("quantity"), bool):
+        return "quantity"
+
+    for col in _PRIMARY_METRIC_PRIORITY:
+        val = row.get(col)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return col
+
+    for col, val in row.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and col not in ("rn", "id"):
+            return col
+    return None
 
 
 def verify_figure_provenance(
@@ -112,36 +243,31 @@ def run_synthesizer(
         if isinstance(tr, dict) and tr.get("source_query_id"):
             valid_query_ids.add(tr["source_query_id"])
 
-    # Step 2: Extract candidate figures from SQL result rows
+    # Step 2: Extract candidate figures and multi-row table from SQL result rows
     candidate_figures: list[Figure] = []
+    table_rows: list[dict[str, Any]] = []
+    raw_rows: list[Any] = []
     if sql_state.get("status") == "ok":
         rows = sql_state.get("rows") or []
         if isinstance(rows, list) and rows:
-            first_row = rows[0]
+            raw_rows = rows
+            is_multi_row = len(rows) > 1
+            normalized_rows = _normalize_table_rows(rows, max_rows=50)
+            if is_multi_row:
+                table_rows = normalized_rows
+
+            first_row = normalized_rows[0] if normalized_rows else None
             if isinstance(first_row, dict):
+                top_label = _extract_row_label(first_row) if is_multi_row else ""
                 for col, val in first_row.items():
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
-                        name = col
-                        unit = ""
-                        _derived_labels = {
-                            "chenh_lech_phai_thu_phai_tra": ("Chênh lệch (Phải thu - Phải trả)", "VNĐ"),
-                        }
-                        try:
-                            kpi_def = get_kpi(col)
-                            name = kpi_def.ten
-                            unit = kpi_def.don_vi
-                        except Exception:
-                            if col in _derived_labels:
-                                name, unit = _derived_labels[col]
-                            elif kpi_keys and len(first_row) == 1:
-                                try:
-                                    kpi_def = get_kpi(kpi_keys[0])
-                                    name = kpi_def.ten
-                                    unit = kpi_def.don_vi
-                                except Exception:
-                                    name = col.replace("_", " ").title()
-                            else:
-                                name = col.replace("_", " ").title()
+                        base_name, unit = _resolve_metric_meta(col, first_row, kpi_keys)
+                        if is_multi_row and top_label:
+                            name = f"Top 1 ({top_label}) — {base_name}"
+                        elif is_multi_row:
+                            name = f"Top 1 — {base_name}"
+                        else:
+                            name = base_name
 
                         as_of = date(2026, 7, 31) if data_profile == "real" else date.today()
                         candidate_figures.append(
@@ -205,26 +331,44 @@ def run_synthesizer(
     # Step 5: Construct deterministic summary (as fallback or primary)
     cutoff_notice = "chốt ngày 31/07/2026" if data_profile == "real" else "dữ liệu mô phỏng synth"
 
-    row_text_items: list[str] = []
-    if sql_state.get("status") == "ok":
-        rows = sql_state.get("rows") or []
-        if isinstance(rows, list) and rows:
-            first_r = rows[0]
-            if isinstance(first_r, dict):
-                for col, val in first_r.items():
-                    if isinstance(val, str) and val.strip() and col not in ("record_type", "rn", "account_no", "item_code", "as_of_date"):
-                        row_text_items.append(f"{col.replace('_', ' ').title()}: {val}")
+    if len(table_rows) > 1:
+        top_n = min(len(table_rows), 5)
+        ranking_items: list[str] = []
+        for idx, row in enumerate(table_rows[:top_n], start=1):
+            label = _extract_row_label(row) or f"Dòng {idx}"
+            metric_col = _pick_primary_metric_col(row, sql_str)
+            if metric_col is not None:
+                _, metric_unit = _resolve_metric_meta(metric_col, row, kpi_keys)
+                formatted_val = format_metric_value(float(row[metric_col]), metric_unit).strip()
+                ranking_items.append(f"{idx}. {label} — {formatted_val}")
+            else:
+                ranking_items.append(f"{idx}. {label}")
 
-    if verified_figures:
-        fig_texts = [f"{f.name}: {format_metric_value(f.value, f.unit)}" for f in verified_figures]
-        all_parts = row_text_items + fig_texts
-        summary_core = f"Theo số liệu từ hệ thống ({cutoff_notice}), " + ", ".join(all_parts) + "."
-    elif row_text_items:
-        summary_core = f"Theo số liệu từ hệ thống ({cutoff_notice}), " + ", ".join(row_text_items) + "."
-    elif rag_state.get("answer_text"):
-        summary_core = rag_state["answer_text"]
+        summary_core = (
+            f"Theo số liệu từ hệ thống ({cutoff_notice}), kết quả gồm {len(raw_rows)} dòng "
+            f"đứng đầu: {'; '.join(ranking_items)}."
+        )
     else:
-        summary_core = "Không có số liệu phù hợp với truy vấn."
+        row_text_items: list[str] = []
+        if sql_state.get("status") == "ok":
+            rows = sql_state.get("rows") or []
+            if isinstance(rows, list) and rows:
+                first_r = rows[0]
+                if isinstance(first_r, dict):
+                    for col, val in first_r.items():
+                        if isinstance(val, str) and val.strip() and col not in ("record_type", "rn", "account_no", "item_code", "as_of_date"):
+                            row_text_items.append(f"{col.replace('_', ' ').title()}: {val}")
+
+        if verified_figures:
+            fig_texts = [f"{f.name}: {format_metric_value(f.value, f.unit)}" for f in verified_figures]
+            all_parts = row_text_items + fig_texts
+            summary_core = f"Theo số liệu từ hệ thống ({cutoff_notice}), " + ", ".join(all_parts) + "."
+        elif row_text_items:
+            summary_core = f"Theo số liệu từ hệ thống ({cutoff_notice}), " + ", ".join(row_text_items) + "."
+        elif rag_state.get("answer_text"):
+            summary_core = rag_state["answer_text"]
+        else:
+            summary_core = "Không có số liệu phù hợp với truy vấn."
 
     if rag_state.get("answer_text") and verified_figures:
         det_summary = f"{summary_core}\n\n{rag_state['answer_text']}"
@@ -242,8 +386,11 @@ def run_synthesizer(
         for r in sql_state.get("rows", []):
             if isinstance(r, dict):
                 for v in r.values():
-                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
                         allowed_values.append(float(v))
+        if len(table_rows) > 1:
+            allowed_values.append(float(len(raw_rows)))
+            allowed_values.extend(float(i) for i in range(1, min(len(table_rows), 5) + 1))
 
         prompt = (
             f"Tóm tắt kết quả phân tích tài chính ({cutoff_notice}):\n"
@@ -277,6 +424,7 @@ def run_synthesizer(
     answer = Answer(
         summary=summary,
         figures=verified_figures,
+        table=table_rows,
         explanation=explanation_obj,
         trend=trend_obj,
         advice=advice_objs,

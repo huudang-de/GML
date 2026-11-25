@@ -7,11 +7,16 @@ Specifications:
 - Review Focus #2: LangGraph node isolation (writes strictly explanation, warnings, trace, and optionally errors)
 """
 
+from decimal import Decimal
 import re
 from typing import Any, Callable
 
 from app.agents.grounding import verify_numerical_grounding
-from app.agents.llm_text import TextLLMClient, create_text_llm_client
+from app.agents.llm_text import (
+    DeterministicTemplateTextClient,
+    TextLLMClient,
+    create_text_llm_client,
+)
 from app.agents.models import Explanation
 from app.knowledge.loader import get_kpi
 from app.knowledge.models import KpiDefinition
@@ -111,23 +116,31 @@ def run_explainer(
     allowed_values: list[float] = []
     primary_sql_val: float | None = None
     source_query_id: str | None = None
+    rows: list[Any] = []
+    sql_str = ""
 
     if sql_state:
         source_query_id = sql_state.get("source_query_id")
+        sql_str = str(sql_state.get("sql") or "")
         rows = sql_state.get("rows", [])
         if isinstance(rows, list):
             for row in rows:
                 if isinstance(row, dict):
                     # Find value matching kpi_key
-                    if primary_key in row and isinstance(row[primary_key], (int, float)):
-                        primary_sql_val = float(row[primary_key])
+                    if primary_key in row and isinstance(row[primary_key], (int, float, Decimal)) and not isinstance(row[primary_key], bool):
+                        if primary_sql_val is None:
+                            primary_sql_val = float(row[primary_key])
 
                     for v in row.values():
-                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
                             f_val = float(v)
                             allowed_values.append(f_val)
                             if primary_sql_val is None:
                                 primary_sql_val = f_val
+
+    is_breakdown = bool(sql_state and (len(rows) > 1 or "GROUP BY" in sql_str.upper()))
+    if is_breakdown:
+        allowed_values.append(float(len(rows)))
 
     # Include threshold numbers (e.g. 0.70, 0.90, 70, 90)
     allowed_values.extend(extract_kpi_threshold_values(kpi_def))
@@ -137,11 +150,32 @@ def run_explainer(
 
     # Step 3: Build deterministic template narrative as safe fallback
     formatted_val = format_metric_value(primary_sql_val, kpi_def.don_vi)
-    deterministic_narrative = (
-        f"{kpi_def.ten} ({kpi_def.key}): {kpi_def.y_nghia}. "
-        f"Công thức tính: {kpi_def.cong_thuc}. "
-        f"Giá trị ghi nhận: {formatted_val}."
-    )
+    if is_breakdown:
+        first_row = rows[0] if rows and isinstance(rows[0], dict) else {}
+        if "product_code" in first_row or "product_name" in first_row:
+            dimension_desc = "theo mã hàng / sản phẩm"
+        elif "warehouse_code" in first_row or "warehouse_name" in first_row:
+            dimension_desc = "theo từng kho"
+        elif "partner_code" in first_row or "partner_name" in first_row:
+            dimension_desc = "theo đối tác (khách hàng / nhà cung cấp)"
+        elif "bank_name" in first_row:
+            dimension_desc = "theo ngân hàng"
+        else:
+            dimension_desc = "theo chiều phân nhóm dữ liệu"
+
+        deterministic_narrative = (
+            f"{kpi_def.ten} ({kpi_def.key}) được phân tích {dimension_desc} "
+            f"(gồm {len(rows)} dòng kết quả, giá trị đứng đầu: {formatted_val}). "
+            f"Ý nghĩa chỉ số: {kpi_def.y_nghia}."
+        )
+        prompt_data_line = f"Phân tích {dimension_desc}, {len(rows)} dòng kết quả, giá trị đứng đầu: {formatted_val}"
+    else:
+        deterministic_narrative = (
+            f"{kpi_def.ten} ({kpi_def.key}): {kpi_def.y_nghia}. "
+            f"Công thức tính: {kpi_def.cong_thuc}. "
+            f"Giá trị ghi nhận: {formatted_val}."
+        )
+        prompt_data_line = f"Dữ liệu thực tế: {formatted_val}"
 
     # Step 4: Synthesize narrative via TextLLMClient
     client = llm_client
@@ -159,15 +193,18 @@ def run_explainer(
         f"Chỉ số: {kpi_def.ten} ({kpi_def.key})\n"
         f"Công thức: {kpi_def.cong_thuc}\n"
         f"Ý nghĩa: {kpi_def.y_nghia}\n"
-        f"Dữ liệu thực tế: {formatted_val}\n\n"
+        f"{prompt_data_line}\n\n"
         "Hãy viết đoạn giải thích ngắn gọn:"
     )
 
     warnings: list[str] = []
-    try:
-        llm_narrative = client.generate_text(system_prompt=system_prompt, user_prompt=user_prompt)
-    except Exception:
+    if is_breakdown and isinstance(client, DeterministicTemplateTextClient):
         llm_narrative = deterministic_narrative
+    else:
+        try:
+            llm_narrative = client.generate_text(system_prompt=system_prompt, user_prompt=user_prompt)
+        except Exception:
+            llm_narrative = deterministic_narrative
 
     # Step 5: Numerical Grounding Verification Guard (TC-T3-08 & M-08)
     verdict = verify_numerical_grounding(
