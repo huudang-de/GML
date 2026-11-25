@@ -123,12 +123,17 @@ def run_synthesizer(
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         name = col
                         unit = ""
+                        _derived_labels = {
+                            "chenh_lech_phai_thu_phai_tra": ("Chênh lệch (Phải thu - Phải trả)", "VNĐ"),
+                        }
                         try:
                             kpi_def = get_kpi(col)
                             name = kpi_def.ten
                             unit = kpi_def.don_vi
                         except Exception:
-                            if kpi_keys:
+                            if col in _derived_labels:
+                                name, unit = _derived_labels[col]
+                            elif kpi_keys and len(first_row) == 1:
                                 try:
                                     kpi_def = get_kpi(kpi_keys[0])
                                     name = kpi_def.ten

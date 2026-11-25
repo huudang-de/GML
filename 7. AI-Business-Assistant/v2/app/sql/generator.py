@@ -210,6 +210,44 @@ class HeuristicGoldenSqlClient:
                     for _ in range(max(1, n))
                 ]
 
+        # Case D: AR vs AP comparison ("Tổng giá trị phải thu khách hàng và giá trị phải trả nhà cung cấp chênh lệch thế nào?")
+        has_ar = any(kw in q_lower for kw in ["phải thu", "phai thu"])
+        has_ap = any(kw in q_lower for kw in ["phải trả", "phai tra"])
+        has_compare = any(
+            kw in q_lower
+            for kw in ["chênh lệch", "chenh lech", "so sánh", "so sanh", "nhiều hơn", "ít hơn", "trừ"]
+        )
+        if has_ar and has_ap and has_compare:
+            ar_ap_diff_sql = (
+                "WITH ar AS (\n"
+                "  SELECT COALESCE(SUM(ending_debit_balance), 0) AS gia_tri_phai_thu\n"
+                "  FROM ai_views.ai_v_cong_no\n"
+                "  WHERE ar_ap_type = 'AR'\n"
+                "    AND partner_group IN ('Khách hàng', 'Khách hàng/ nhà cung cấp')\n"
+                "    AND rn = 1\n"
+                "),\n"
+                "ap AS (\n"
+                "  SELECT COALESCE(SUM(ending_credit_balance), 0) AS gia_tri_phai_tra\n"
+                "  FROM ai_views.ai_v_cong_no\n"
+                "  WHERE ar_ap_type = 'AP'\n"
+                "    AND partner_group IN ('Nhà cung cấp', 'Khách hàng/ nhà cung cấp')\n"
+                "    AND rn = 1\n"
+                ")\n"
+                "SELECT\n"
+                "  ar.gia_tri_phai_thu,\n"
+                "  ap.gia_tri_phai_tra,\n"
+                "  (ar.gia_tri_phai_thu - ap.gia_tri_phai_tra) AS chenh_lech_phai_thu_phai_tra\n"
+                "FROM ar, ap;"
+            )
+            return [
+                SqlDraft(
+                    sql=ar_ap_diff_sql,
+                    explanation_short="So sánh giá trị phải thu khách hàng, phải trả nhà cung cấp và chênh lệch (Phải thu - Phải trả)",
+                    kpi_keys=["gia_tri_phai_thu", "gia_tri_phai_tra"],
+                )
+                for _ in range(max(1, n))
+            ]
+
         # 3. Match against Golden Query Bank
         if ctx.golden_matches:
             top_match = ctx.golden_matches[0]
