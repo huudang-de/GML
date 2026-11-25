@@ -613,6 +613,17 @@ def test_heuristic_breakdown_rbac_denial_and_abstention_gate():
     assert drafts_abstain[0].out_of_scope_reason is not None
     assert drafts_abstain[0].out_of_scope_reason.startswith("ABSTAIN_UNSUPPORTED_BREAKDOWN:")
 
+    # "nội thất" ("noi that") must NOT match "no" (debt) substring
+    ctx_noi_that = build_sql_prompt_context(
+        question="Top 10 khách hàng nội thất mua nhiều nhất",
+        role="ceo",
+        data_profile="real",
+    )
+    drafts_noi_that = client.generate_candidates(ctx_noi_that, n=1)
+    assert drafts_noi_that[0].sql == ""
+    assert drafts_noi_that[0].out_of_scope_reason is not None
+    assert drafts_noi_that[0].out_of_scope_reason.startswith("ABSTAIN_UNSUPPORTED_BREAKDOWN:")
+
 
 def test_golden_queries_and_role_profiles_never_abstain():
     """Verify none of the Golden Queries in index.yaml or role_profiles.yaml trigger Abstention Gate."""

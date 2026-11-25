@@ -372,3 +372,37 @@ def test_explainer_multirow_breakdown_describes_dimension():
     assert "theo mã hàng / sản phẩm" in explanation.narrative
     assert "2 dòng" in explanation.narrative
     assert "UNGROUNDED_NUMBER" not in warnings
+
+
+def test_explainer_picks_kpi_metric_column_over_preceding_count():
+    """Fix Wave: sku_count/quantity before total_value must not be formatted as VNĐ."""
+    sql_state = {
+        "sql": (
+            "SELECT warehouse_code, warehouse_name, COUNT(DISTINCT product_code) AS sku_count, "
+            "SUM(quantity) AS quantity, SUM(total_value) AS total_value "
+            "FROM ai_views.ai_v_ton_kho WHERE record_type = 'balance' "
+            "GROUP BY warehouse_code, warehouse_name ORDER BY total_value DESC LIMIT 10"
+        ),
+        "rows": [
+            {
+                "warehouse_code": "KHO-HY",
+                "warehouse_name": "Kho Hưng Yên",
+                "sku_count": 42,
+                "quantity": Decimal("1000"),
+                "total_value": Decimal("12500000000"),
+            },
+            {
+                "warehouse_code": "KHO-BD",
+                "warehouse_name": "Kho Bình Dương",
+                "sku_count": 30,
+                "quantity": Decimal("700"),
+                "total_value": Decimal("8500000000"),
+            },
+        ],
+        "source_query_id": "sql-exp-02",
+    }
+    explanation, warnings = run_explainer(kpi_keys=["gia_tri_hang_ton_kho"], sql_state=sql_state)
+    assert explanation is not None
+    assert "42 VNĐ" not in explanation.narrative
+    assert "12,50" in explanation.narrative or "12.500.000.000" in explanation.narrative
+    assert "UNGROUNDED_NUMBER" not in warnings

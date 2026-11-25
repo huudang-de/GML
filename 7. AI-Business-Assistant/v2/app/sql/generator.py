@@ -165,7 +165,8 @@ class HeuristicGoldenSqlClient:
             ]
 
         # 3. Top N AR customers (ai_v_cong_no)
-        has_ar_ctx = any(kw in q_norm for kw in ["phai thu", "cong no", "no"])
+        has_debt_word = bool(re.search(r"\bno\b", q_norm))
+        has_ar_ctx = has_debt_word or any(kw in q_norm for kw in ["phai thu", "cong no"])
         has_cust_breakdown = has_ranking_or_breakdown or "theo khach hang" in q_norm or "khach hang nao" in q_norm
         if "khach hang" in q_norm and has_ar_ctx and has_cust_breakdown and "phai tra" not in q_norm:
             if "ai_v_cong_no" not in ctx.allowed_views:
@@ -192,7 +193,7 @@ class HeuristicGoldenSqlClient:
             ]
 
         # 4. Top N AP suppliers (ai_v_cong_no)
-        has_ap_ctx = any(kw in q_norm for kw in ["phai tra", "cong no", "no"])
+        has_ap_ctx = has_debt_word or any(kw in q_norm for kw in ["phai tra", "cong no"])
         has_supp_breakdown = has_ranking_or_breakdown or "theo nha cung cap" in q_norm or "nha cung cap nao" in q_norm
         if "nha cung cap" in q_norm and has_ap_ctx and has_supp_breakdown:
             if "ai_v_cong_no" not in ctx.allowed_views:

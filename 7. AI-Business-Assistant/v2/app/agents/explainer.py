@@ -119,17 +119,32 @@ def run_explainer(
     rows: list[Any] = []
     sql_str = ""
 
+    _KPI_PREFERRED_COLUMNS: dict[str, tuple[str, ...]] = {
+        "gia_tri_hang_ton_kho": ("total_value", "ending_value"),
+        "so_luong_hang_ton_kho": ("quantity", "ending_quantity"),
+        "tong_ma_san_pham": ("sku_count", "product_count"),
+        "gia_tri_phai_thu": ("gia_tri_phai_thu", "ending_debit_balance"),
+        "gia_tri_phai_tra": ("gia_tri_phai_tra", "ending_credit_balance"),
+        "tien_gui_co_ky_han": ("tong_tien_gui", "deposit_amount"),
+        "du_no_ngan_han": ("du_no_goc", "principal_balance"),
+        "du_no_vay": ("du_no_goc", "principal_balance"),
+    }
+
     if sql_state:
         source_query_id = sql_state.get("source_query_id")
         sql_str = str(sql_state.get("sql") or "")
         rows = sql_state.get("rows", [])
         if isinstance(rows, list):
+            preferred_cols = (primary_key, *_KPI_PREFERRED_COLUMNS.get(primary_key, ()))
             for row in rows:
                 if isinstance(row, dict):
-                    # Find value matching kpi_key
-                    if primary_key in row and isinstance(row[primary_key], (int, float, Decimal)) and not isinstance(row[primary_key], bool):
-                        if primary_sql_val is None:
-                            primary_sql_val = float(row[primary_key])
+                    # Prefer column matching kpi_key or mapped metric column before generic fallback
+                    if primary_sql_val is None:
+                        for col_name in preferred_cols:
+                            col_val = row.get(col_name)
+                            if isinstance(col_val, (int, float, Decimal)) and not isinstance(col_val, bool):
+                                primary_sql_val = float(col_val)
+                                break
 
                     for v in row.values():
                         if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
