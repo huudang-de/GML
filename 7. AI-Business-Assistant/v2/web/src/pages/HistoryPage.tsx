@@ -42,6 +42,7 @@ export function HistoryPage() {
   const [error, setError] = useState<string | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   const loadHistory = useCallback(async () => {
     setIsLoading(true);
@@ -71,12 +72,13 @@ export function HistoryPage() {
 
   const handleClearHistory = async () => {
     setClearing(true);
+    setClearError(null);
     try {
       await apiClient.clearHistory({ profile: activeProfile });
       setTurns([]);
       setConfirmClearOpen(false);
     } catch (err) {
-      setError(
+      setClearError(
         err instanceof ApiClientError
           ? err.detailMessage
           : "Không thể xoá lịch sử truy vấn."
@@ -124,7 +126,10 @@ export function HistoryPage() {
               variant="destructive"
               size="sm"
               disabled={turns.length === 0}
-              onClick={() => setConfirmClearOpen(true)}
+              onClick={() => {
+                setClearError(null);
+                setConfirmClearOpen(true);
+              }}
               className="gap-1.5"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -202,8 +207,19 @@ export function HistoryPage() {
       </Card>
 
       {/* Clear History Confirmation Dialog */}
-      <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
-        <DialogContent onClose={() => setConfirmClearOpen(false)}>
+      <Dialog
+        open={confirmClearOpen}
+        onOpenChange={(open) => {
+          setConfirmClearOpen(open);
+          if (!open) setClearError(null);
+        }}
+      >
+        <DialogContent
+          onClose={() => {
+            setConfirmClearOpen(false);
+            setClearError(null);
+          }}
+        >
           <DialogHeader>
             <DialogTitle>Xác nhận xoá lịch sử truy vấn</DialogTitle>
             <DialogDescription>
@@ -214,6 +230,12 @@ export function HistoryPage() {
               sẽ bị xoá vĩnh viễn và không thể khôi phục.
             </DialogDescription>
           </DialogHeader>
+
+          {clearError && (
+            <div className="mt-3 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {clearError}
+            </div>
+          )}
 
           <DialogFooter>
             <Button

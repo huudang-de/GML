@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Pencil, Plus, RefreshCw } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { Bell, Pencil, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,7 +18,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import {
   Table,
@@ -29,7 +29,7 @@ import {
 } from "@/components/ui/table";
 import { useAuth } from "@/context/AuthContext";
 import { apiClient, ApiClientError } from "@/lib/api";
-import type { ActionItem, ActionLevel, ActionStatus } from "@/lib/types";
+import type { ActionItem, ActionStatus } from "@/lib/types";
 import { formatViDateTime } from "@/lib/utils";
 import {
   filterActions,
@@ -41,21 +41,12 @@ export { filterActions, getActionStatusMeta } from "@/pages/businessHelpers";
 
 export function ActionsPage() {
   const { activeProfile } = useAuth();
+  const navigate = useNavigate();
 
   const [actions, setActions] = useState<ActionItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<ActionStatusFilter>("all");
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
-  // Create Dialog
-  const [createOpen, setCreateOpen] = useState(false);
-  const [createTitle, setCreateTitle] = useState("");
-  const [createKpiKey, setCreateKpiKey] = useState("");
-  const [createLevel, setCreateLevel] = useState<ActionLevel>("canh_bao");
-  const [createDueDate, setCreateDueDate] = useState("");
-  const [createNote, setCreateNote] = useState("");
-  const [createBusy, setCreateBusy] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
 
   // Update Dialog
   const [editingAction, setEditingAction] = useState<ActionItem | null>(null);
@@ -89,47 +80,6 @@ export function ActionsPage() {
     () => filterActions(actions, statusFilter),
     [actions, statusFilter]
   );
-
-  const openCreateModal = () => {
-    setCreateTitle("");
-    setCreateKpiKey("");
-    setCreateLevel("canh_bao");
-    setCreateDueDate("");
-    setCreateNote("");
-    setCreateError(null);
-    setCreateOpen(true);
-  };
-
-  const handleCreateSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!createTitle.trim() || !createKpiKey.trim()) return;
-    setCreateBusy(true);
-    setCreateError(null);
-    try {
-      const created = await apiClient.createAction(
-        {
-          source_type: "chat",
-          source_ref: `manual-${Date.now()}`,
-          kpi_key: createKpiKey.trim(),
-          level: createLevel,
-          title: createTitle.trim(),
-          due_date: createDueDate.trim() || null,
-          note: createNote.trim() || null,
-        },
-        activeProfile
-      );
-      setActions((prev) => [created, ...prev]);
-      setCreateOpen(false);
-    } catch (err) {
-      setCreateError(
-        err instanceof ApiClientError
-          ? err.detailMessage
-          : "Không thể tạo hành động."
-      );
-    } finally {
-      setCreateBusy(false);
-    }
-  };
 
   const openEditModal = (action: ActionItem) => {
     setEditingAction(action);
@@ -174,7 +124,7 @@ export function ActionsPage() {
           <div>
             <CardTitle className="text-base">Danh sách Kế hoạch Hành động</CardTitle>
             <CardDescription>
-              Theo dõi và cập nhật tiến độ xử lý các đầu việc từ cảnh báo & AI.
+              Theo dõi và cập nhật tiến độ xử lý các đầu việc được tạo từ Cảnh báo hoặc Chat AI.
             </CardDescription>
           </div>
 
@@ -207,12 +157,13 @@ export function ActionsPage() {
 
             <Button
               type="button"
+              variant="secondary"
               size="sm"
-              onClick={openCreateModal}
+              onClick={() => navigate("/alerts")}
               className="gap-1.5"
             >
-              <Plus className="h-4 w-4" />
-              Thêm hành động
+              <Bell className="h-3.5 w-3.5" />
+              Tạo từ Cảnh báo
             </Button>
           </div>
         </CardHeader>
@@ -298,105 +249,6 @@ export function ActionsPage() {
           )}
         </CardContent>
       </Card>
-
-      {/* Create Action Dialog */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent onClose={() => setCreateOpen(false)}>
-          <form onSubmit={(e) => void handleCreateSubmit(e)}>
-            <DialogHeader>
-              <DialogTitle>Thêm kế hoạch hành động</DialogTitle>
-              <DialogDescription>
-                Tạo đầu việc mới để theo dõi xử lý KPI hoặc cảnh báo.
-              </DialogDescription>
-            </DialogHeader>
-
-            <div className="mt-4 space-y-3">
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-foreground">
-                  Tiêu đề hành động *
-                </label>
-                <Input
-                  required
-                  value={createTitle}
-                  onChange={(e) => setCreateTitle(e.target.value)}
-                  placeholder="Ví dụ: Kiểm tra công nợ quá hạn..."
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-foreground">
-                    Mã KPI *
-                  </label>
-                  <Input
-                    required
-                    value={createKpiKey}
-                    onChange={(e) => setCreateKpiKey(e.target.value)}
-                    placeholder="revenue_mtd"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-foreground">
-                    Mức độ
-                  </label>
-                  <Select
-                    value={createLevel}
-                    onChange={(e) =>
-                      setCreateLevel(e.target.value as ActionLevel)
-                    }
-                  >
-                    <option value="canh_bao">Cảnh báo</option>
-                    <option value="nghiem_trong">Nghiêm trọng</option>
-                  </Select>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-foreground">
-                  Hạn hoàn thành
-                </label>
-                <Input
-                  type="date"
-                  value={createDueDate}
-                  onChange={(e) => setCreateDueDate(e.target.value)}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-foreground">
-                  Ghi chú
-                </label>
-                <textarea
-                  rows={3}
-                  value={createNote}
-                  onChange={(e) => setCreateNote(e.target.value)}
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  placeholder="Ghi chú thực hiện..."
-                />
-              </div>
-
-              {createError && (
-                <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-                  {createError}
-                </div>
-              )}
-            </div>
-
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setCreateOpen(false)}
-              >
-                Huỷ
-              </Button>
-              <Button type="submit" disabled={createBusy}>
-                {createBusy ? "Đang tạo..." : "Tạo hành động"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
 
       {/* Update Action Dialog */}
       <Dialog

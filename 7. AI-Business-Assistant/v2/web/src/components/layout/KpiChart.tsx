@@ -144,16 +144,18 @@ export function KpiChart({
               stroke={NAVY_COLOR}
               strokeWidth={compact ? 2 : 2.5}
               dot={(props) => {
-                const { cx, cy, payload } = props as {
+                const { cx, cy, index, payload } = props as {
                   cx?: number;
                   cy?: number;
+                  index?: number;
                   payload?: { isLatest?: boolean; label?: string };
                 };
-                if (cx === undefined || cy === undefined) return <g key={payload?.label} />;
-                if (compact && !payload?.isLatest) return <g key={payload?.label} />;
+                const key = `dot-${index ?? 0}`;
+                if (cx === undefined || cy === undefined) return <g key={key} />;
+                if (compact && !payload?.isLatest) return <g key={key} />;
                 return (
                   <circle
-                    key={payload?.label}
+                    key={key}
                     cx={cx}
                     cy={cy}
                     r={payload?.isLatest ? 4 : 2.5}

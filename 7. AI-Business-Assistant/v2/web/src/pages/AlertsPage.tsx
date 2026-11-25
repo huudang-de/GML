@@ -59,7 +59,8 @@ export function AlertsPage() {
   const [actionDueDate, setActionDueDate] = useState("");
   const [actionNote, setActionNote] = useState("");
   const [actionSubmitting, setActionSubmitting] = useState(false);
-  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const loadAlerts = useCallback(async () => {
     setIsLoading(true);
@@ -125,10 +126,11 @@ export function AlertsPage() {
   };
 
   const openActionDialog = (alert: AlertItem) => {
-    setActionTitle(`Xử lý cảnh báo ${alert.kpi_key}`);
+    const ev = extractAlertEvidence(alert);
+    setActionTitle(ev.approvedActions[0] ?? "");
     setActionDueDate("");
-    setActionNote(alert.message);
-    setActionFeedback(null);
+    setActionNote("");
+    setActionError(null);
     setActionDialogOpen(true);
   };
 
@@ -136,7 +138,7 @@ export function AlertsPage() {
     e.preventDefault();
     if (!selectedAlert || !actionTitle.trim()) return;
     setActionSubmitting(true);
-    setActionFeedback(null);
+    setActionError(null);
     try {
       await apiClient.createAction(
         {
@@ -151,9 +153,9 @@ export function AlertsPage() {
         activeProfile
       );
       setActionDialogOpen(false);
-      setActionFeedback("Đã tạo kế hoạch hành động mới.");
+      setActionSuccess("Đã tạo kế hoạch hành động mới.");
     } catch (err) {
-      setActionFeedback(
+      setActionError(
         err instanceof ApiClientError
           ? err.detailMessage
           : "Không thể tạo hành động."
@@ -167,12 +169,12 @@ export function AlertsPage() {
 
   return (
     <div className="space-y-4">
-      {actionFeedback && (
+      {actionSuccess && (
         <div className="flex items-center justify-between rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
-          <span>{actionFeedback}</span>
+          <span>{actionSuccess}</span>
           <button
             type="button"
-            onClick={() => setActionFeedback(null)}
+            onClick={() => setActionSuccess(null)}
             className="text-xs font-medium underline"
           >
             Đóng
@@ -389,7 +391,7 @@ export function AlertsPage() {
                       Giá trị thực tế
                     </div>
                     <div className="mt-1 font-mono text-xl font-bold tabular-nums text-primary">
-                      {formatKpiValue(evidence.actualValue)}
+                      {formatKpiValue(evidence.actualValue, evidence.unit)}
                     </div>
                   </div>
                   <div className="rounded-md border border-border bg-slate-50 p-3.5">
@@ -397,7 +399,7 @@ export function AlertsPage() {
                       Ngưỡng cảnh báo
                     </div>
                     <div className="mt-1 font-mono text-xl font-bold tabular-nums text-secondary">
-                      {formatKpiValue(evidence.thresholdValue)}
+                      {formatKpiValue(evidence.thresholdValue, evidence.unit)}
                     </div>
                   </div>
                   <div className="rounded-md border border-border bg-slate-50 p-3.5">
@@ -434,6 +436,7 @@ export function AlertsPage() {
                     data={evidence.series}
                     variant="line"
                     height={250}
+                    unit={evidence.unit}
                     threshold={evidence.thresholdValue}
                   />
                 </div>
@@ -458,17 +461,28 @@ export function AlertsPage() {
             </DialogHeader>
 
             <div className="mt-4 space-y-3">
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-foreground">
-                  Tiêu đề hành động *
-                </label>
-                <Input
-                  required
-                  value={actionTitle}
-                  onChange={(e) => setActionTitle(e.target.value)}
-                  placeholder="Ví dụ: Rà soát tồn kho ván MDF..."
-                />
-              </div>
+              {evidence && evidence.approvedActions.length > 0 ? (
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-foreground">
+                    Hành động đề xuất đã phê duyệt *
+                  </label>
+                  <Select
+                    required
+                    value={actionTitle}
+                    onChange={(e) => setActionTitle(e.target.value)}
+                  >
+                    {evidence.approvedActions.map((act) => (
+                      <option key={act} value={act}>
+                        {act}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              ) : (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
+                  Cảnh báo này chưa có hành động đề xuất được phê duyệt từ hệ thống.
+                </div>
+              )}
 
               <div className="space-y-1">
                 <label className="text-xs font-medium text-foreground">
@@ -494,9 +508,9 @@ export function AlertsPage() {
                 />
               </div>
 
-              {actionFeedback && (
+              {actionError && (
                 <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-                  {actionFeedback}
+                  {actionError}
                 </div>
               )}
             </div>
@@ -509,7 +523,15 @@ export function AlertsPage() {
               >
                 Huỷ
               </Button>
-              <Button type="submit" disabled={actionSubmitting}>
+              <Button
+                type="submit"
+                disabled={
+                  actionSubmitting ||
+                  !evidence ||
+                  evidence.approvedActions.length === 0 ||
+                  !actionTitle.trim()
+                }
+              >
                 {actionSubmitting ? "Đang lưu..." : "Lưu hành động"}
               </Button>
             </DialogFooter>

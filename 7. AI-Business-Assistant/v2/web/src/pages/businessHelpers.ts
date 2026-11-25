@@ -27,6 +27,8 @@ export interface AlertEvidenceData {
   actualValue: number | null;
   thresholdValue: number | null;
   periodLabel: string | null;
+  unit: string | null;
+  approvedActions: string[];
 }
 
 export type AlertSeverityFilter = "all" | "critical" | "warning";
@@ -195,6 +197,24 @@ export function extractAlertEvidence(alert: AlertItem): AlertEvidenceData {
   const coverageWarning =
     typeof rawCov === "string" && rawCov.trim() ? rawCov.trim() : null;
 
+  const rawUnit = ev.unit;
+  const unit =
+    typeof rawUnit === "string" && rawUnit.trim() ? rawUnit.trim() : null;
+
+  const rawApproved = Array.isArray(ev.approved_actions) ? ev.approved_actions : [];
+  const approvedActions: string[] = [];
+  for (const entry of rawApproved) {
+    if (typeof entry === "string" && entry.trim()) {
+      approvedActions.push(entry.trim());
+    } else if (entry && typeof entry === "object") {
+      const rec = entry as Record<string, unknown>;
+      const text = rec.title ?? rec.label ?? rec.name;
+      if (typeof text === "string" && text.trim()) {
+        approvedActions.push(text.trim());
+      }
+    }
+  }
+
   const series = normalizeSeries(ev.series ?? ev.points ?? ev.history);
 
   return {
@@ -203,6 +223,8 @@ export function extractAlertEvidence(alert: AlertItem): AlertEvidenceData {
     actualValue,
     thresholdValue,
     periodLabel,
+    unit,
+    approvedActions,
   };
 }
 

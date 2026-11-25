@@ -88,7 +88,12 @@ describe("Alerts helpers", () => {
       period: "2026-11",
       occurrence_count: 2,
       evidence: {
+        unit: "VND",
         coverage_warning: "Thiếu dữ liệu chi nhánh miền Trung",
+        approved_actions: [
+          "Gọi nhắc công nợ nhóm khách hàng quá hạn > 30 ngày",
+          { title: "Tạm khoá hạn mức tín dụng đại lý vượt trần" },
+        ],
         series: [
           { period: "2026-09", value: 1_100_000_000 },
           { period: "2026-10", value: 1_800_000_000 },
@@ -129,17 +134,26 @@ describe("Alerts helpers", () => {
     ).toEqual([1]);
   });
 
-  it("extracts alert evidence and normalizes series with latest flag", () => {
+  it("extracts alert evidence, unit, approvedActions, and normalizes series with latest flag", () => {
     const ev = extractAlertEvidence(sampleAlerts[0]);
     expect(ev.actualValue).toBe(2_500_000_000);
     expect(ev.thresholdValue).toBe(1_500_000_000);
     expect(ev.periodLabel).toBe("2026-11");
+    expect(ev.unit).toBe("VND");
     expect(ev.coverageWarning).toBe("Thiếu dữ liệu chi nhánh miền Trung");
+    expect(ev.approvedActions).toEqual([
+      "Gọi nhắc công nợ nhóm khách hàng quá hạn > 30 ngày",
+      "Tạm khoá hạn mức tín dụng đại lý vượt trần",
+    ]);
     expect(ev.series).toEqual([
       { label: "2026-09", value: 1_100_000_000, isLatest: false },
       { label: "2026-10", value: 1_800_000_000, isLatest: false },
       { label: "2026-11", value: 2_500_000_000, isLatest: true },
     ]);
+
+    const emptyEv = extractAlertEvidence(sampleAlerts[1]);
+    expect(emptyEv.unit).toBeNull();
+    expect(emptyEv.approvedActions).toEqual([]);
   });
 
   it("handles malformed or empty series safely", () => {
