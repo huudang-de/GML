@@ -191,3 +191,42 @@ def test_normalize_sql_ast_skeleton_table_alias_and_qualifiers():
     q4 = "SELECT ton_cuoi_ky FROM ai_views.ai_v_ton_kho WHERE ma_kho = 'KHO2'"
     assert normalize_sql_ast_skeleton(q3) == normalize_sql_ast_skeleton(q4)
 
+
+def test_catalog_synced_columns_and_mandatory_filters():
+    """Task 1: catalog.yaml includes synced views.sql.j2 columns and mandatory_filters."""
+    from app.core.security import load_catalog
+
+    catalog = load_catalog()
+    views = catalog["views"]
+
+    cong_no_cols = {c["name"] for c in views["ai_v_cong_no"]["columns"]}
+    assert {"rn", "ending_debit_balance", "ending_credit_balance", "ending_balance", "invoice_no", "voucher_no", "debit_amount", "credit_amount"}.issubset(cong_no_cols)
+    assert views["ai_v_cong_no"].get("mandatory_filters")
+
+    no_vay_cols = {c["name"] for c in views["ai_v_no_vay"]["columns"]}
+    assert {"rn", "account_no", "credit_balance", "debit_balance", "posting_date", "contract_no", "remaining_principal", "credit_limit", "appraised_value", "loan_value", "max_loan_amount"}.issubset(no_vay_cols)
+    assert views["ai_v_no_vay"].get("mandatory_filters")
+
+    tien_gui_cols = {c["name"] for c in views["ai_v_tien_gui"]["columns"]}
+    assert {"passbook_no", "bank_code", "original_amount", "remaining_value", "maturity_date", "term"}.issubset(tien_gui_cols)
+    assert views["ai_v_tien_gui"].get("mandatory_filters")
+
+    dong_tien_cols = {c["name"] for c in views["ai_v_dong_tien"]["columns"]}
+    assert {"voucher_no", "account_no", "account_name", "reciprocal_account", "bank_name", "bank_code", "partner_code", "debit_amount", "credit_amount"}.issubset(dong_tien_cols)
+
+    assert views["ai_v_ton_kho"].get("mandatory_filters")
+
+
+def test_format_catalog_markdown_renders_mandatory_filters_and_dimensions():
+    """Task 1: format_catalog_markdown renders mandatory_filters and dimensions hints."""
+    from app.core.security import load_catalog
+    from app.sql.context import format_catalog_markdown
+
+    catalog = load_catalog()
+    md = format_catalog_markdown(catalog, {"ai_v_ton_kho", "ai_v_cong_no"})
+    assert "**Quy tắc lọc bắt buộc:**" in md
+    assert "record_type = 'balance'" in md
+    assert "rn = 1" in md
+    assert "**Chiều phân tích (Dimensions):**" in md
+
+

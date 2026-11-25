@@ -99,6 +99,14 @@ def format_catalog_markdown(catalog: dict, allowed_views: Set[str]) -> str:
             md_lines.append(f"**Mô tả:** {vmeta['description']}")
         if vmeta.get("grain"):
             md_lines.append(f"**Hạt dữ liệu:** {vmeta['grain']}")
+        if vmeta.get("mandatory_filters"):
+            md_lines.append("**Quy tắc lọc bắt buộc:**")
+            for mf in vmeta["mandatory_filters"]:
+                md_lines.append(f"- {mf}")
+        if vmeta.get("dimensions"):
+            dims = vmeta["dimensions"]
+            dims_str = ", ".join(dims) if isinstance(dims, list) else str(dims)
+            md_lines.append(f"**Chiều phân tích (Dimensions):** {dims_str}")
         md_lines.append("**Các cột:**")
         for col in vmeta.get("columns", []):
             unit_str = f" ({col['unit']})" if col.get("unit") else ""
