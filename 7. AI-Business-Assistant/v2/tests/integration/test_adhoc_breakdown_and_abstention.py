@@ -1,0 +1,224 @@
+"""Integration tests for ad-hoc Top-N breakdowns, RBAC enforcement, and abstention gate.
+
+Verifies end-to-end execution against real PostgreSQL ai_views using
+HeuristicGoldenSqlClient and build_analytical_graph() (offline mode via conftest.py).
+"""
+
+import pytest
+
+from app.agents.sql_agent import run_sql_pipeline
+from app.agents.synthesizer import run_synthesizer
+from app.orchestration.graph import build_analytical_graph
+from app.orchestration.state import ChatState
+from app.sql.generator import HeuristicGoldenSqlClient
+
+
+@pytest.mark.parametrize("role", ["quan_ly_kho", "ceo"])
+def test_top_10_inventory_by_value_pipeline_and_synthesizer(role: str):
+    """Top 10 mã hàng tồn theo giá trị returns 10 descending rows and populated Answer.table."""
+    question = "Top 10 mã hàng tồn theo giá trị"
+    sql_out = run_sql_pipeline(
+        question=question,
+        role=role,
+        data_profile="real",
+        llm_client=HeuristicGoldenSqlClient(),
+    )
+
+    assert sql_out.status == "ok"
+    assert sql_out.row_count == 10
+    assert len(sql_out.rows) == 10
+    assert sql_out.confidence >= 0.45
+
+    state: ChatState = {
+        "request_id": f"int-inv-{role}",
+        "user": {"id": f"u-{role}", "role": role},
+        "session_id": "sess-int-01",
+        "query": question,
+        "data_profile": "real",
+        "kpi_keys": sql_out.kpi_keys,
+        "sql": {
+            "sql": sql_out.sql,
+            "columns": sql_out.columns,
+            "rows": sql_out.rows,
+            "row_count": sql_out.row_count,
+            "status": sql_out.status,
+            "confidence": sql_out.confidence,
+            "source_query_id": sql_out.source_query_id,
+        },
+        "warnings": sql_out.warnings,
+        "errors": [],
+        "trace": [],
+    }
+    answer, _ = run_synthesizer(state)
+
+    assert len(answer.table) == 10
+    values = [float(row["total_value"]) for row in answer.table]
+    assert values == sorted(values, reverse=True)
+    assert len(answer.figures) >= 1
+    assert answer.confidence >= 0.45
+
+    top_label = answer.table[0].get("product_name") or answer.table[0].get("product_code")
+    assert top_label and str(top_label) in answer.summary
+
+
+def test_top_5_ar_customers_ke_toan_truong():
+    """Top 5 khách hàng nợ phải thu lớn nhất as ke_toan_truong returns <= 5 descending rows."""
+    question = "Top 5 khách hàng nợ phải thu lớn nhất"
+    sql_out = run_sql_pipeline(
+        question=question,
+        role="ke_toan_truong",
+        data_profile="real",
+        llm_client=HeuristicGoldenSqlClient(),
+    )
+
+    assert sql_out.status == "ok"
+    assert 1 <= sql_out.row_count <= 5
+    assert 1 <= len(sql_out.rows) <= 5
+
+    state: ChatState = {
+        "request_id": "int-ar-ktt",
+        "user": {"id": "u-ktt", "role": "ke_toan_truong"},
+        "session_id": "sess-int-02",
+        "query": question,
+        "data_profile": "real",
+        "kpi_keys": sql_out.kpi_keys,
+        "sql": {
+            "sql": sql_out.sql,
+            "columns": sql_out.columns,
+            "rows": sql_out.rows,
+            "row_count": sql_out.row_count,
+            "status": sql_out.status,
+            "confidence": sql_out.confidence,
+            "source_query_id": sql_out.source_query_id,
+        },
+        "warnings": sql_out.warnings,
+        "errors": [],
+        "trace": [],
+    }
+    answer, _ = run_synthesizer(state)
+
+    if len(sql_out.rows) > 1:
+        assert 1 < len(answer.table) <= 5
+        values = [float(row["gia_tri_phai_thu"]) for row in answer.table]
+        assert values == sorted(values, reverse=True)
+    else:
+        assert len(answer.figures) >= 1
+
+
+def test_inventory_by_warehouse_quan_ly_kho():
+    """Tồn kho theo từng kho as quan_ly_kho groups by warehouse_code and warehouse_name."""
+    question = "Tồn kho theo từng kho"
+    sql_out = run_sql_pipeline(
+        question=question,
+        role="quan_ly_kho",
+        data_profile="real",
+        llm_client=HeuristicGoldenSqlClient(),
+    )
+
+    assert sql_out.status == "ok"
+    assert sql_out.row_count >= 1
+    assert len(sql_out.rows) >= 1
+    for row in sql_out.rows:
+        assert "warehouse_code" in row
+        assert "warehouse_name" in row
+        assert "total_value" in row
+
+    warehouses = [row["warehouse_code"] for row in sql_out.rows]
+    assert len(warehouses) == len(set(warehouses))
+
+    state: ChatState = {
+        "request_id": "int-wh-qlk",
+        "user": {"id": "u-qlk", "role": "quan_ly_kho"},
+        "session_id": "sess-int-03",
+        "query": question,
+        "data_profile": "real",
+        "kpi_keys": sql_out.kpi_keys,
+        "sql": {
+            "sql": sql_out.sql,
+            "columns": sql_out.columns,
+            "rows": sql_out.rows,
+            "row_count": sql_out.row_count,
+            "status": sql_out.status,
+            "confidence": sql_out.confidence,
+            "source_query_id": sql_out.source_query_id,
+        },
+        "warnings": sql_out.warnings,
+        "errors": [],
+        "trace": [],
+    }
+    answer, _ = run_synthesizer(state)
+
+    if len(sql_out.rows) > 1:
+        assert len(answer.table) == len(sql_out.rows)
+        values = [float(row["total_value"]) for row in answer.table]
+        assert values == sorted(values, reverse=True)
+
+
+def test_unsupported_sales_rep_breakdown_abstains_cleanly():
+    """Unsupported breakdown abstains cleanly with no_data and no misleading scalar total."""
+    question = "Top 10 nhân viên kinh doanh có doanh số cao nhất"
+    sql_out = run_sql_pipeline(
+        question=question,
+        role="ceo",
+        data_profile="real",
+        llm_client=HeuristicGoldenSqlClient(),
+    )
+
+    assert sql_out.status == "no_data"
+    assert sql_out.sql is None
+    assert sql_out.rows == []
+    assert sql_out.error
+
+    graph = build_analytical_graph()
+    out = graph.invoke(
+        {
+            "request_id": "int-abstain-ceo",
+            "user": {"id": "u-ceo", "role": "ceo"},
+            "session_id": "sess-int-04",
+            "query": question,
+            "data_profile": "real",
+            "warnings": [],
+            "errors": [],
+            "trace": [],
+        }
+    )
+    ans = out.get("answer", {})
+    assert out.get("needs_clarification") is True
+    assert ans.get("figures") == []
+    assert ans.get("table") == []
+    assert ans.get("confidence", 0.0) == 0.0
+
+
+def test_top_10_inventory_rbac_blocked_for_ke_toan_truong():
+    """ke_toan_truong cannot access ai_v_ton_kho via Semantic Breakdown Compiler."""
+    question = "Top 10 mã hàng tồn theo giá trị"
+    sql_out = run_sql_pipeline(
+        question=question,
+        role="ke_toan_truong",
+        data_profile="real",
+        llm_client=HeuristicGoldenSqlClient(),
+    )
+
+    assert sql_out.status in ("rejected", "no_data")
+    assert sql_out.error == "RBAC_DENIED"
+    assert sql_out.sql is None
+    assert sql_out.rows == []
+
+    graph = build_analytical_graph()
+    out = graph.invoke(
+        {
+            "request_id": "int-rbac-ktt",
+            "user": {"id": "u-ktt", "role": "ke_toan_truong"},
+            "session_id": "sess-int-05",
+            "query": question,
+            "data_profile": "real",
+            "warnings": [],
+            "errors": [],
+            "trace": [],
+        }
+    )
+    ans = out.get("answer", {})
+    assert out.get("needs_clarification") is True
+    assert ans.get("figures") == []
+    assert ans.get("table") == []
+    assert ans.get("confidence", 0.0) == 0.0
