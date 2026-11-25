@@ -511,3 +511,182 @@ def test_sql_models_schemas():
     )
     assert attempt.attempt_no == 1
     assert attempt.sanitized_error is None
+
+
+# ==============================================================================
+# Semantic Breakdown Compiler, Abstention Gate & Gemini Fallback Chain Tests
+# ==============================================================================
+
+def test_heuristic_top_10_inventory_by_value_and_limit_clamp():
+    """Top 10 inventory by value & Top 100 clamping to 50 by quantity."""
+    from app.sql.context import build_sql_prompt_context
+    from app.sql.generator import HeuristicGoldenSqlClient
+
+    client = HeuristicGoldenSqlClient()
+
+    ctx10 = build_sql_prompt_context(
+        question="Top 10 mã hàng tồn theo giá trị",
+        role="quan_ly_kho",
+        data_profile="real",
+    )
+    drafts10 = client.generate_candidates(ctx10, n=1)
+    assert len(drafts10) == 1
+    assert drafts10[0].out_of_scope_reason is None
+    sql10 = drafts10[0].sql
+    assert "FROM ai_views.ai_v_ton_kho" in sql10
+    assert "WHERE record_type = 'balance'" in sql10
+    assert "GROUP BY product_code, product_name, unit" in sql10
+    assert "ORDER BY total_value DESC NULLS LAST" in sql10
+    assert "LIMIT 10" in sql10
+
+    ctx100 = build_sql_prompt_context(
+        question="Top 100 mã hàng tồn theo số lượng",
+        role="ceo",
+        data_profile="real",
+    )
+    drafts100 = client.generate_candidates(ctx100, n=1)
+    assert drafts100[0].out_of_scope_reason is None
+    assert "ORDER BY quantity DESC NULLS LAST" in drafts100[0].sql
+    assert "LIMIT 50" in drafts100[0].sql
+
+
+def test_heuristic_top_5_ar_customers_and_inventory_by_warehouse():
+    """Top 5 AR customers and inventory by warehouse generate valid breakdown SQL."""
+    from app.sql.context import build_sql_prompt_context
+    from app.sql.generator import HeuristicGoldenSqlClient
+
+    client = HeuristicGoldenSqlClient()
+
+    ctx_ar = build_sql_prompt_context(
+        question="Top 5 khách hàng nợ phải thu lớn nhất",
+        role="ke_toan_truong",
+        data_profile="real",
+    )
+    drafts_ar = client.generate_candidates(ctx_ar, n=1)
+    assert drafts_ar[0].out_of_scope_reason is None
+    sql_ar = drafts_ar[0].sql
+    assert "FROM ai_views.ai_v_cong_no" in sql_ar
+    assert "ar_ap_type = 'AR'" in sql_ar
+    assert "rn = 1" in sql_ar
+    assert "GROUP BY partner_code, partner_name" in sql_ar
+    assert "ORDER BY gia_tri_phai_thu DESC NULLS LAST" in sql_ar
+    assert "LIMIT 5" in sql_ar
+
+    ctx_wh = build_sql_prompt_context(
+        question="Tồn kho theo từng kho hiện tại",
+        role="quan_ly_kho",
+        data_profile="real",
+    )
+    drafts_wh = client.generate_candidates(ctx_wh, n=1)
+    assert drafts_wh[0].out_of_scope_reason is None
+    sql_wh = drafts_wh[0].sql
+    assert "FROM ai_views.ai_v_ton_kho" in sql_wh
+    assert "WHERE record_type = 'balance'" in sql_wh
+    assert "GROUP BY warehouse_code, warehouse_name" in sql_wh
+
+
+def test_heuristic_breakdown_rbac_denial_and_abstention_gate():
+    """RBAC denial for ke_toan_truong on inventory & Abstention Gate for unsupported breakdowns."""
+    from app.sql.context import build_sql_prompt_context
+    from app.sql.generator import HeuristicGoldenSqlClient
+
+    client = HeuristicGoldenSqlClient()
+
+    # ke_toan_truong does NOT have ai_v_ton_kho
+    ctx_rbac = build_sql_prompt_context(
+        question="Top 10 mã hàng tồn theo giá trị",
+        role="ke_toan_truong",
+        data_profile="real",
+    )
+    drafts_rbac = client.generate_candidates(ctx_rbac, n=1)
+    assert drafts_rbac[0].sql == ""
+    assert drafts_rbac[0].out_of_scope_reason == "RBAC_DENIED"
+
+    # Unsupported breakdown -> Abstention Gate
+    ctx_abstain = build_sql_prompt_context(
+        question="Top 10 nhân viên kinh doanh có doanh số cao nhất",
+        role="ceo",
+        data_profile="real",
+    )
+    drafts_abstain = client.generate_candidates(ctx_abstain, n=1)
+    assert drafts_abstain[0].sql == ""
+    assert drafts_abstain[0].out_of_scope_reason is not None
+    assert drafts_abstain[0].out_of_scope_reason.startswith("ABSTAIN_UNSUPPORTED_BREAKDOWN:")
+
+
+def test_golden_queries_and_role_profiles_never_abstain():
+    """Verify none of the Golden Queries in index.yaml or role_profiles.yaml trigger Abstention Gate."""
+    from pathlib import Path
+    import yaml
+    from app.sql.context import build_sql_prompt_context
+    from app.sql.generator import HeuristicGoldenSqlClient
+
+    client = HeuristicGoldenSqlClient()
+    v2_root = Path(__file__).resolve().parents[2]
+
+    index_data = yaml.safe_load((v2_root / "app/knowledge/golden_queries/index.yaml").read_text(encoding="utf-8"))
+    for q in index_data.get("queries", []):
+        ctx = build_sql_prompt_context(question=q["question_vi"], role="ceo", data_profile="real")
+        drafts = client.generate_candidates(ctx, n=1)
+        assert drafts[0].out_of_scope_reason is None, f"Golden query {q['id']} abstained!"
+        assert drafts[0].sql.strip() != ""
+
+    profiles = yaml.safe_load((v2_root / "app/knowledge/role_profiles.yaml").read_text(encoding="utf-8"))
+    for role_name, profile in profiles.items():
+        if not profile.get("suggested_questions"):
+            continue
+        for sq in profile["suggested_questions"]:
+            ctx = build_sql_prompt_context(question=sq, role=role_name, data_profile="real")
+            drafts = client.generate_candidates(ctx, n=1)
+            assert drafts[0].out_of_scope_reason is None, f"Suggested question '{sq}' for {role_name} abstained!"
+            assert drafts[0].sql.strip() != ""
+
+
+def test_gemini_fallback_model_chain_on_503_and_few_shot_prompting():
+    """GeminiSqlLLMClient retries fallback models on 503 UNAVAILABLE and injects few-shot Golden SQL."""
+    from unittest.mock import patch
+    from app.core.config import Settings
+    from app.sql.context import build_sql_prompt_context
+    from app.sql.generator import GeminiSqlLLMClient
+
+    settings = Settings(
+        google_api_key="test-key-12345678901234567890",
+        llm_model="gemini-3.8-flash",
+        llm_fallback_models=["gemini-2.5-flash", "gemini-2.0-flash"],
+    )
+    client = GeminiSqlLLMClient(settings=settings)
+    ctx = build_sql_prompt_context(
+        question="Tổng dư nợ ngắn hạn hiện tại là bao nhiêu?",
+        role="ceo",
+        data_profile="real",
+    )
+
+    called_models: list[str] = []
+    captured_system_prompts: list[str] = []
+
+    def fake_create_llm(model_name: str | None = None):
+        m = model_name or settings.llm_model
+        called_models.append(m)
+        mock_llm = MagicMock()
+
+        def fake_invoke(messages):
+            captured_system_prompts.append(str(messages[0].content))
+            if m == "gemini-3.8-flash":
+                raise RuntimeError("503 UNAVAILABLE: model overloaded")
+            resp = MagicMock()
+            resp.content = '[{"sql": "SELECT SUM(credit_balance) FROM ai_views.ai_v_no_vay;", "explanation_short": "Fallback ok", "kpi_keys": ["du_no_ngan_han"]}]'
+            return resp
+
+        mock_llm.invoke.side_effect = fake_invoke
+        return mock_llm
+
+    with patch.object(client, "_create_llm", side_effect=fake_create_llm):
+        drafts = client.generate_candidates(ctx, n=1)
+
+    assert called_models == ["gemini-3.8-flash", "gemini-2.5-flash"]
+    assert len(drafts) == 1
+    assert "ai_views.ai_v_no_vay" in drafts[0].sql
+    assert drafts[0].explanation_short == "Fallback ok"
+    assert len(captured_system_prompts) >= 1
+    assert "VÍ DỤ GOLDEN SQL TƯƠNG ĐỒNG" in captured_system_prompts[0]
+    assert "CÔNG THỨC KPI LIÊN QUAN" in captured_system_prompts[0]

@@ -18,7 +18,7 @@ import urllib.error
 from pydantic import BaseModel
 
 from app.core.config import Settings, get_settings
-from app.sql.context import SqlPromptContext
+from app.sql.context import SqlPromptContext, _strip_accents
 from app.sql.models import SqlDraft
 
 logger = logging.getLogger(__name__)
@@ -67,8 +67,224 @@ class MockSqlLLMClient:
 class HeuristicGoldenSqlClient:
     """Deterministic SQL generator for offline testing and evaluation (TC-T8-01).
 
-    Leverages Golden Query Bank matching, C1 caveats detection, and schema rules.
+    Leverages Golden Query Bank matching, C1 caveats detection, Semantic Breakdown Compiler,
+    Abstention Gate, and schema rules.
     """
+
+    @staticmethod
+    def _extract_limit_n(question: str, default: int = 10) -> int:
+        """Extract Top-N limit from question, clamped to [1, 50]."""
+        match = re.search(r"\btop\s*(\d+)\b", question.lower())
+        if match:
+            return max(1, min(50, int(match.group(1))))
+        return default
+
+    @staticmethod
+    def _rbac_denied_draft(ctx: SqlPromptContext, view_name: str) -> list[SqlDraft]:
+        return [
+            SqlDraft(
+                sql="",
+                explanation_short=f"Role '{ctx.role}' does not have permission to query '{view_name}'.",
+                out_of_scope_reason="RBAC_DENIED",
+                kpi_keys=[],
+            )
+        ]
+
+    def _compile_semantic_breakdown(
+        self, ctx: SqlPromptContext, q_norm: str, n: int
+    ) -> list[SqlDraft] | None:
+        """Compile deterministic GROUP BY / ORDER BY / LIMIT queries for supported dimensions."""
+        limit_n = self._extract_limit_n(ctx.question, default=10)
+        has_top = bool(re.search(r"\btop\s*\d*\b", q_norm))
+        has_ranking_or_breakdown = has_top or any(
+            kw in q_norm
+            for kw in [
+                "cao nhat",
+                "lon nhat",
+                "nhieu nhat",
+                "theo ma",
+                "theo tung",
+                "chi tiet",
+                "danh sach",
+            ]
+        )
+
+        # 1. Inventory by warehouse (ai_v_ton_kho)
+        has_inv_ctx = any(kw in q_norm for kw in ["ton kho", "hang ton", "ton"])
+        has_wh_dim = (
+            "theo kho" in q_norm
+            or "tung kho" in q_norm
+            or "kho nao" in q_norm
+            or ("cac kho" in q_norm and "tong " not in q_norm and "tai cac kho" not in q_norm)
+        )
+        if has_wh_dim and has_inv_ctx:
+            if "ai_v_ton_kho" not in ctx.allowed_views:
+                return self._rbac_denied_draft(ctx, "ai_v_ton_kho")
+            sql = (
+                "SELECT warehouse_code, warehouse_name, COUNT(DISTINCT product_code) AS sku_count, "
+                "SUM(quantity) AS quantity, SUM(total_value) AS total_value\n"
+                "FROM ai_views.ai_v_ton_kho\n"
+                "WHERE record_type = 'balance'\n"
+                "GROUP BY warehouse_code, warehouse_name\n"
+                "ORDER BY total_value DESC NULLS LAST\n"
+                f"LIMIT {limit_n};"
+            )
+            return [
+                SqlDraft(
+                    sql=sql,
+                    explanation_short="Tồn kho phân tích theo từng kho",
+                    kpi_keys=["gia_tri_hang_ton_kho"],
+                )
+                for _ in range(max(1, n))
+            ]
+
+        # 2. Inventory by product (ai_v_ton_kho)
+        has_product_entity = any(
+            kw in q_norm for kw in ["ma hang", "san pham", "vat tu", "ma ton", "hang ton"]
+        )
+        if has_product_entity and has_ranking_or_breakdown:
+            if "ai_v_ton_kho" not in ctx.allowed_views:
+                return self._rbac_denied_draft(ctx, "ai_v_ton_kho")
+            order_col = "quantity" if "so luong" in q_norm else "total_value"
+            kpi_key = "so_luong_hang_ton_kho" if order_col == "quantity" else "gia_tri_hang_ton_kho"
+            sql = (
+                "SELECT product_code, product_name, unit, SUM(quantity) AS quantity, SUM(total_value) AS total_value\n"
+                "FROM ai_views.ai_v_ton_kho\n"
+                "WHERE record_type = 'balance'\n"
+                "GROUP BY product_code, product_name, unit\n"
+                f"ORDER BY {order_col} DESC NULLS LAST\n"
+                f"LIMIT {limit_n};"
+            )
+            return [
+                SqlDraft(
+                    sql=sql,
+                    explanation_short=f"Top {limit_n} mã hàng tồn kho theo {order_col}",
+                    kpi_keys=[kpi_key],
+                )
+                for _ in range(max(1, n))
+            ]
+
+        # 3. Top N AR customers (ai_v_cong_no)
+        has_ar_ctx = any(kw in q_norm for kw in ["phai thu", "cong no", "no"])
+        has_cust_breakdown = has_ranking_or_breakdown or "theo khach hang" in q_norm or "khach hang nao" in q_norm
+        if "khach hang" in q_norm and has_ar_ctx and has_cust_breakdown and "phai tra" not in q_norm:
+            if "ai_v_cong_no" not in ctx.allowed_views:
+                return self._rbac_denied_draft(ctx, "ai_v_cong_no")
+            sql = (
+                "SELECT partner_code, partner_name, SUM(ending_debit_balance) AS gia_tri_phai_thu, "
+                "MAX(overdue_days) AS max_overdue_days\n"
+                "FROM ai_views.ai_v_cong_no\n"
+                "WHERE ar_ap_type = 'AR'\n"
+                "  AND partner_group IN ('Khách hàng', 'Khách hàng/ nhà cung cấp')\n"
+                "  AND rn = 1\n"
+                "GROUP BY partner_code, partner_name\n"
+                "HAVING SUM(ending_debit_balance) > 0\n"
+                "ORDER BY gia_tri_phai_thu DESC NULLS LAST\n"
+                f"LIMIT {limit_n};"
+            )
+            return [
+                SqlDraft(
+                    sql=sql,
+                    explanation_short=f"Top {limit_n} khách hàng nợ phải thu cao nhất",
+                    kpi_keys=["gia_tri_phai_thu"],
+                )
+                for _ in range(max(1, n))
+            ]
+
+        # 4. Top N AP suppliers (ai_v_cong_no)
+        has_ap_ctx = any(kw in q_norm for kw in ["phai tra", "cong no", "no"])
+        has_supp_breakdown = has_ranking_or_breakdown or "theo nha cung cap" in q_norm or "nha cung cap nao" in q_norm
+        if "nha cung cap" in q_norm and has_ap_ctx and has_supp_breakdown:
+            if "ai_v_cong_no" not in ctx.allowed_views:
+                return self._rbac_denied_draft(ctx, "ai_v_cong_no")
+            sql = (
+                "SELECT partner_code, partner_name, SUM(ending_credit_balance) AS gia_tri_phai_tra\n"
+                "FROM ai_views.ai_v_cong_no\n"
+                "WHERE ar_ap_type = 'AP'\n"
+                "  AND partner_group IN ('Nhà cung cấp', 'Khách hàng/ nhà cung cấp')\n"
+                "  AND rn = 1\n"
+                "GROUP BY partner_code, partner_name\n"
+                "HAVING SUM(ending_credit_balance) > 0\n"
+                "ORDER BY gia_tri_phai_tra DESC NULLS LAST\n"
+                f"LIMIT {limit_n};"
+            )
+            return [
+                SqlDraft(
+                    sql=sql,
+                    explanation_short=f"Top {limit_n} nhà cung cấp phải trả cao nhất",
+                    kpi_keys=["gia_tri_phai_tra"],
+                )
+                for _ in range(max(1, n))
+            ]
+
+        # 5 & 6. Bank breakdowns (ai_v_no_vay, ai_v_tien_gui)
+        has_bank_breakdown = (
+            "theo ngan hang" in q_norm
+            or "tung ngan hang" in q_norm
+            or "ngan hang nao" in q_norm
+            or has_ranking_or_breakdown
+        )
+        if "ngan hang" in q_norm and has_bank_breakdown:
+            if "tien gui" in q_norm:
+                if "ai_v_tien_gui" not in ctx.allowed_views:
+                    return self._rbac_denied_draft(ctx, "ai_v_tien_gui")
+                sql = (
+                    "SELECT bank_name, COUNT(*) AS so_hop_dong, SUM(deposit_amount) AS tong_tien_gui\n"
+                    "FROM ai_views.ai_v_tien_gui\n"
+                    "WHERE is_active_at_cutoff = TRUE\n"
+                    "GROUP BY bank_name\n"
+                    "ORDER BY tong_tien_gui DESC NULLS LAST\n"
+                    f"LIMIT {limit_n};"
+                )
+                return [
+                    SqlDraft(
+                        sql=sql,
+                        explanation_short="Tiền gửi có kỳ hạn theo từng ngân hàng",
+                        kpi_keys=["tien_gui_co_ky_han"],
+                    )
+                    for _ in range(max(1, n))
+                ]
+
+            if any(kw in q_norm for kw in ["no vay", "du no", "han muc", "vay"]):
+                if "ai_v_no_vay" not in ctx.allowed_views:
+                    return self._rbac_denied_draft(ctx, "ai_v_no_vay")
+                sql = (
+                    "SELECT bank_name, SUM(granted_limit) AS han_muc_duoc_cap, "
+                    "SUM(principal_balance) AS du_no_goc\n"
+                    "FROM ai_views.ai_v_no_vay\n"
+                    "WHERE record_type = 'credit_limit'\n"
+                    "GROUP BY bank_name\n"
+                    "ORDER BY du_no_goc DESC NULLS LAST\n"
+                    f"LIMIT {limit_n};"
+                )
+                return [
+                    SqlDraft(
+                        sql=sql,
+                        explanation_short="Dư nợ và hạn mức tín dụng theo từng ngân hàng",
+                        kpi_keys=["han_muc_duoc_cap", "du_no_ngan_han"],
+                    )
+                    for _ in range(max(1, n))
+                ]
+
+        return None
+
+    @staticmethod
+    def _should_abstain_breakdown(q_norm: str) -> bool:
+        """Return True if question asks for an unsupported ranking/entity breakdown."""
+        if re.search(r"\btop\s*\d*\b", q_norm):
+            return True
+        unsupported_modifiers = [
+            "theo tung",
+            "chi tiet tung",
+            "danh sach cac",
+            "nhan vien kinh doanh",
+            "nhan vien ban hang",
+            "theo nhan vien",
+            "theo khu vuc",
+            "theo chi nhanh",
+            "theo phong ban",
+        ]
+        return any(mod in q_norm for mod in unsupported_modifiers)
 
     def generate_candidates(self, ctx: SqlPromptContext, n: int = 3) -> list[SqlDraft]:
         # 1. Check known missing data / out of scope (C1 caveats)
@@ -248,6 +464,25 @@ class HeuristicGoldenSqlClient:
                 for _ in range(max(1, n))
             ]
 
+        # 2.8 Semantic Breakdown Compiler & Abstention Gate (before Golden Query Bank)
+        q_norm = _strip_accents(ctx.question)
+        breakdown_drafts = self._compile_semantic_breakdown(ctx, q_norm, n)
+        if breakdown_drafts is not None:
+            return breakdown_drafts
+
+        if self._should_abstain_breakdown(q_norm):
+            return [
+                SqlDraft(
+                    sql="",
+                    explanation_short=(
+                        "Câu hỏi yêu cầu phân tích chi tiết/xếp hạng chưa được hỗ trợ ở chế độ dự phòng "
+                        "hoặc dữ liệu không có chiều phân tích này."
+                    ),
+                    out_of_scope_reason=f"ABSTAIN_UNSUPPORTED_BREAKDOWN: {ctx.question}",
+                    kpi_keys=[],
+                )
+            ]
+
         # 3. Match against Golden Query Bank
         if ctx.golden_matches:
             top_match = ctx.golden_matches[0]
@@ -294,16 +529,46 @@ class GeminiSqlLLMClient:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
 
-    def _create_llm(self) -> Any:
+    def _model_chain(self) -> list[str]:
+        """Return deduplicated model fallback chain preserving order."""
+        seen: set[str] = set()
+        chain: list[str] = []
+        for model in [self.settings.llm_model, *self.settings.llm_fallback_models]:
+            m = (model or "").strip()
+            if m and m not in seen:
+                seen.add(m)
+                chain.append(m)
+        return chain
+
+    def _create_llm(self, model_name: str | None = None) -> Any:
         from langchain_google_genai import ChatGoogleGenerativeAI
 
         return ChatGoogleGenerativeAI(
-            model=self.settings.llm_model,
+            model=model_name or self.settings.llm_model,
             google_api_key=self.settings.google_api_key,
             temperature=0.0,
             timeout=12.0,
             max_retries=1,
         )
+
+    @staticmethod
+    def _format_few_shot_section(ctx: SqlPromptContext) -> str:
+        """Format top-3 Golden Queries and matched KPIs as few-shot prompt guidance."""
+        sections: list[str] = []
+        if ctx.golden_matches:
+            lines = ["VÍ DỤ GOLDEN SQL TƯƠNG ĐỒNG (Few-shot):"]
+            for idx, gm in enumerate(ctx.golden_matches[:3], start=1):
+                lines.append(f"{idx}. Câu hỏi: {gm.query.question_vi}")
+                lines.append(f"   SQL:\n```sql\n{gm.query.sql_text.strip()}\n```")
+            sections.append("\n".join(lines))
+
+        if ctx.matched_kpis:
+            lines = ["CÔNG THỨC KPI LIÊN QUAN:"]
+            for kpi in ctx.matched_kpis:
+                lines.append(f"- {kpi.key} ({kpi.ten}): {kpi.cong_thuc}")
+            sections.append("\n".join(lines))
+
+        return "\n\n".join(sections)
 
     def generate_candidates(self, ctx: SqlPromptContext, n: int = 3) -> list[SqlDraft]:
         if ctx.known_missing_data_reason:
@@ -315,63 +580,72 @@ class GeminiSqlLLMClient:
                 )
             ]
 
-        try:
-            from langchain_core.messages import SystemMessage, HumanMessage
+        from langchain_core.messages import SystemMessage, HumanMessage
 
-            llm = self._create_llm()
+        few_shot_block = self._format_few_shot_section(ctx)
+        few_shot_text = f"\n\n{few_shot_block}" if few_shot_block else ""
 
-            system_prompt = (
-                "Bạn là chuyên gia cơ sở dữ liệu và kế toán của Công ty Cổ phần Gỗ Minh Long.\n"
-                "Nhiệm vụ: Viết truy vấn PostgreSQL (schema ai_views) để trả lời câu hỏi của người dùng.\n"
-                f"Người dùng có vai trò: {ctx.role}.\n"
-                f"Ngày chốt số liệu (AS_OF_DATE): {ctx.as_of_date.isoformat()}.\n"
-                "QUY TẮC BẮT BUỘC:\n"
-                "1. Chỉ truy vấn các view trong schema ai_views được liệt kê dưới đây.\n"
-                "2. Chỉ tạo câu lệnh SELECT đơn lẻ, không dùng INSERT/UPDATE/DELETE/DROP.\n"
-                "3. Luôn trả lời bằng định dạng JSON có cấu trúc là một mảng gồm các đối tượng có các trường: "
-                "'sql' (chuỗi), 'explanation_short' (chuỗi giải thích ngắn gọn), 'kpi_keys' (mảng chuỗi các KPI liên quan).\n\n"
-                f"DANH MỤC VIEWS:\n{ctx.catalog_markdown}\n\n"
-                f"LƯU Ý DỮ LIỆU C1:\n" + "\n".join(f"- {c}" for c in ctx.c1_caveats) + "\n"
-            )
+        system_prompt = (
+            "Bạn là chuyên gia cơ sở dữ liệu và kế toán của Công ty Cổ phần Gỗ Minh Long.\n"
+            "Nhiệm vụ: Viết truy vấn PostgreSQL (schema ai_views) để trả lời câu hỏi của người dùng.\n"
+            f"Người dùng có vai trò: {ctx.role}.\n"
+            f"Ngày chốt số liệu (AS_OF_DATE): {ctx.as_of_date.isoformat()}.\n"
+            "QUY TẮC BẮT BUỘC:\n"
+            "1. Chỉ truy vấn các view trong schema ai_views được liệt kê dưới đây.\n"
+            "2. Chỉ tạo câu lệnh SELECT đơn lẻ, không dùng INSERT/UPDATE/DELETE/DROP.\n"
+            "3. Luôn trả lời bằng định dạng JSON có cấu trúc là một mảng gồm các đối tượng có các trường: "
+            "'sql' (chuỗi), 'explanation_short' (chuỗi giải thích ngắn gọn), 'kpi_keys' (mảng chuỗi các KPI liên quan).\n\n"
+            f"DANH MỤC VIEWS:\n{ctx.catalog_markdown}\n\n"
+            f"LƯU Ý DỮ LIỆU C1:\n" + "\n".join(f"- {c}" for c in ctx.c1_caveats)
+            + few_shot_text
+            + "\n"
+        )
 
-            human_prompt = f"Câu hỏi: {ctx.question}\nHãy sinh {n} phương án SQL."
-            messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
-            response = llm.invoke(messages)
-            content = str(response.content)
+        human_prompt = f"Câu hỏi: {ctx.question}\nHãy sinh {n} phương án SQL."
+        messages = [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
 
-            # Extract JSON block
-            candidates = self._parse_json_candidates(content)
-            if candidates:
-                return candidates[:n]
-        except Exception as e:
-            logger.warning("Gemini generation failed: %s, falling back to heuristic", e)
+        for model_name in self._model_chain():
+            try:
+                llm = self._create_llm(model_name=model_name)
+                response = llm.invoke(messages)
+                content = str(response.content)
 
+                candidates = self._parse_json_candidates(content)
+                if candidates:
+                    return candidates[:n]
+                logger.warning("Gemini model %s returned empty/unparseable SQL candidates", model_name)
+            except Exception as e:
+                logger.warning("Gemini generation failed on model %s: %s", model_name, e)
+
+        logger.warning("All Gemini models failed, falling back to heuristic")
         # Fallback to heuristic client on API error
         return HeuristicGoldenSqlClient().generate_candidates(ctx, n=n)
 
     def repair_sql(self, ctx: SqlPromptContext, broken_sql: str, sanitized_error: str) -> str:
-        try:
-            from langchain_core.messages import HumanMessage
+        from langchain_core.messages import HumanMessage
 
-            llm = self._create_llm()
+        prompt = (
+            "Bạn là chuyên gia sửa lỗi SQL PostgreSQL cho schema ai_views.\n"
+            f"Schema danh mục:\n{ctx.catalog_markdown}\n\n"
+            f"SQL bị lỗi:\n```sql\n{broken_sql}\n```\n"
+            f"Thông báo lỗi đã làm sạch:\n{sanitized_error}\n\n"
+            "Hãy sửa lỗi và chỉ trả về duy nhất câu lệnh SQL đã sửa chữa trong khối ```sql ... ```."
+        )
 
-            prompt = (
-                "Bạn là chuyên gia sửa lỗi SQL PostgreSQL cho schema ai_views.\n"
-                f"Schema danh mục:\n{ctx.catalog_markdown}\n\n"
-                f"SQL bị lỗi:\n```sql\n{broken_sql}\n```\n"
-                f"Thông báo lỗi đã làm sạch:\n{sanitized_error}\n\n"
-                "Hãy sửa lỗi và chỉ trả về duy nhất câu lệnh SQL đã sửa chữa trong khối ```sql ... ```."
-            )
+        for model_name in self._model_chain():
+            try:
+                llm = self._create_llm(model_name=model_name)
+                res = llm.invoke([HumanMessage(content=prompt)])
+                text = str(res.content)
+                match = re.search(r"```(?:sql)?(.*?)```", text, re.DOTALL | re.IGNORECASE)
+                if match:
+                    return match.group(1).strip()
+                if text.strip():
+                    return text.strip()
+            except Exception as e:
+                logger.warning("Gemini repair failed on model %s: %s", model_name, e)
 
-            res = llm.invoke([HumanMessage(content=prompt)])
-            text = str(res.content)
-            match = re.search(r"```(?:sql)?(.*?)```", text, re.DOTALL | re.IGNORECASE)
-            if match:
-                return match.group(1).strip()
-            return text.strip()
-        except Exception as e:
-            logger.warning("Gemini repair failed: %s", e)
-            return HeuristicGoldenSqlClient().repair_sql(ctx, broken_sql, sanitized_error)
+        return HeuristicGoldenSqlClient().repair_sql(ctx, broken_sql, sanitized_error)
 
     def _parse_json_candidates(self, text: str) -> list[SqlDraft]:
         try:
