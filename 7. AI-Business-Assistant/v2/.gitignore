@@ -1,2 +1,6 @@
 # Data and ChromaDB
 data/chroma_db/
+
+# Frontend build & dependencies (v2/web)
+web/node_modules/
+web/dist/

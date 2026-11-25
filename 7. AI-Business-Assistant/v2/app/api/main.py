@@ -7,13 +7,15 @@ Specifications:
 - Spec §5 T5, §11.7
 """
 
+from pathlib import Path
 import re
 from typing import Any
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.deps import (
@@ -77,6 +79,20 @@ def create_app(
         app.dependency_overrides[get_settings] = lambda: app_settings
     if dependency_overrides:
         app.dependency_overrides.update(dependency_overrides)
+
+    # 0. CORS Middleware for local Vite / frontend dev servers
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     # 1. Request ID and observability middleware
     @app.middleware("http")
@@ -182,6 +198,26 @@ def create_app(
     app.include_router(feedback.router)
     app.include_router(history.router)
     app.include_router(metrics.router)
+
+    # 4. Optional SPA static mount when v2/web/dist is built
+    dist_dir = Path(__file__).resolve().parents[2] / "web" / "dist"
+    index_html = dist_dir / "index.html"
+    if dist_dir.is_dir() and index_html.is_file():
+        resolved_dist = dist_dir.resolve()
+        reserved_prefixes = ("v1", "docs", "redoc", "openapi.json", "health", "ready", "metrics")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            clean_path = full_path.lstrip("/")
+            if clean_path == "" or clean_path == "index.html":
+                return FileResponse(index_html)
+            first_segment = clean_path.split("/", 1)[0]
+            if first_segment in reserved_prefixes:
+                raise HTTPException(status_code=404, detail="Not Found")
+            candidate = (resolved_dist / clean_path).resolve()
+            if candidate.is_relative_to(resolved_dist) and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(index_html)
 
     return app
 

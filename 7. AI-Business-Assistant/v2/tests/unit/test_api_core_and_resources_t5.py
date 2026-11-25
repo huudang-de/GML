@@ -358,3 +358,21 @@ def test_history_endpoint_strictly_isolated_by_user():
         headers={"Authorization": "Bearer gml-dev-token-ceo"},
     )
     assert len(ceo_hist_after.json()["turns"]) >= 1
+
+
+def test_cors_preflight_allows_vite_dev_origin():
+    """Verify CORSMiddleware allows Vite dev server origin on OPTIONS /v1/health."""
+    app = create_app(settings=Settings())
+    client = TestClient(app)
+
+    res = client.options(
+        "/v1/health",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "Authorization,Content-Type",
+        },
+    )
+    assert res.status_code == 200
+    assert res.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert res.headers.get("access-control-allow-credentials") == "true"
