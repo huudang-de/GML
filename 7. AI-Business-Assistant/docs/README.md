@@ -28,7 +28,13 @@
 - [2026-11-15-v2-p3r-agents-revision-plan.md](./plans/03-v2-dataagent-revision/2026-11-15-v2-p3r-agents-revision-plan.md)
 - [2026-11-15-v2-p4r-api-and-ui-revision-plan.md](./plans/03-v2-dataagent-revision/2026-11-15-v2-p4r-api-and-ui-revision-plan.md)
 
-### `04-v2-ux-and-iam/` — Giao diện Minh Long & Hệ thống Đăng nhập / Admin IAM (2026-11-18)
+### `04-v2-ux-and-iam/` — Giao diện Minh Long, `shadcn/ui` & Hệ thống Đăng nhập / Admin IAM (2026-11-18 .. 2026-11-25)
 - [2026-11-18-v2-ux-minh-long-redesign-plan.md](./plans/04-v2-ux-and-iam/2026-11-18-v2-ux-minh-long-redesign-plan.md)
 - [2026-11-18-v2-login-iam-admin-design.md](./plans/04-v2-ux-and-iam/2026-11-18-v2-login-iam-admin-design.md)
 - [2026-11-18-v2-login-iam-admin-plan.md](./plans/04-v2-ux-and-iam/2026-11-18-v2-login-iam-admin-plan.md)
+- [2026-11-25-v2-shadcn-ui-redesign-design.md](./plans/04-v2-ux-and-iam/2026-11-25-v2-shadcn-ui-redesign-design.md)
+- [2026-11-25-v2-shadcn-ui-redesign-plan.md](./plans/04-v2-ux-and-iam/2026-11-25-v2-shadcn-ui-redesign-plan.md)
+
+### `05-v2-semantic-sql-and-abstention/` — Cải tiến Semantic SQL, Bảng Đa Dòng (`Top-N`) & Abstention Gate (2026-11-25)
+- [2026-11-25-v2-semantic-sql-and-abstention-design.md](./plans/05-v2-semantic-sql-and-abstention/2026-11-25-v2-semantic-sql-and-abstention-design.md)
+- [2026-11-25-v2-semantic-sql-and-abstention-plan.md](./plans/05-v2-semantic-sql-and-abstention/2026-11-25-v2-semantic-sql-and-abstention-plan.md)
