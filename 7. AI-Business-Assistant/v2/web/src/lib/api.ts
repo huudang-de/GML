@@ -133,7 +133,11 @@ export class ApiClient {
         // Ignore JSON parse error for non-JSON error responses
       }
 
-      if (response.status === 401) {
+      if (
+        response.status === 401 &&
+        path !== "/v1/auth/login" &&
+        errorCode !== "INVALID_CREDENTIALS"
+      ) {
         this.onUnauthorizedFn?.();
       }
 

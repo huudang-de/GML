@@ -90,4 +90,99 @@ describe("ApiClient error and 401 handling", () => {
     await expect(client.getMe()).rejects.toBeInstanceOf(ApiClientError);
     expect(onUnauthorized).not.toHaveBeenCalled();
   });
+
+  it("does NOT trigger onUnauthorized on 401 INVALID_CREDENTIALS for /v1/auth/login or /v1/auth/change-password", async () => {
+    const onUnauthorized = vi.fn();
+    const client = new ApiClient({
+      getToken: () => "test-token-123",
+      onUnauthorized,
+    });
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "INVALID_CREDENTIALS",
+              message: "Sai tên đăng nhập hoặc mật khẩu.",
+              request_id: "req-login-1",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "INVALID_CREDENTIALS",
+              message: "Mật khẩu hiện tại không đúng.",
+              request_id: "req-cp-1",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+    await expect(
+      client.login({ username: "ceo", password: "wrong" })
+    ).rejects.toMatchObject({ status: 401, errorCode: "INVALID_CREDENTIALS" });
+
+    await expect(
+      client.changePassword({
+        current_password: "wrong",
+        new_password: "NewPassword123",
+      })
+    ).rejects.toMatchObject({ status: 401, errorCode: "INVALID_CREDENTIALS" });
+
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it("triggers onUnauthorized on 401 UNAUTHORIZED/SESSION_EXPIRED for /v1/auth/change-password and /v1/overview", async () => {
+    const onUnauthorized = vi.fn();
+    const client = new ApiClient({
+      getToken: () => "test-token-123",
+      onUnauthorized,
+    });
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "SESSION_EXPIRED",
+              message: "Phiên đã hết hạn.",
+              request_id: "req-cp-2",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "UNAUTHORIZED",
+              message: "Không có quyền truy cập.",
+              request_id: "req-ov-1",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+    await expect(
+      client.changePassword({
+        current_password: "OldPassword123",
+        new_password: "NewPassword123",
+      })
+    ).rejects.toMatchObject({ status: 401, errorCode: "SESSION_EXPIRED" });
+
+    await expect(client.getOverview()).rejects.toMatchObject({
+      status: 401,
+      errorCode: "UNAUTHORIZED",
+    });
+
+    expect(onUnauthorized).toHaveBeenCalledTimes(2);
+  });
 });
