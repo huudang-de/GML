@@ -18,6 +18,10 @@ import {
   useAuth,
 } from "@/context/AuthContext";
 import { ChangePasswordPage, LoginPage } from "@/pages/LoginPage";
+import { OverviewPage } from "@/pages/OverviewPage";
+import { AlertsPage } from "@/pages/AlertsPage";
+import { ActionsPage } from "@/pages/ActionsPage";
+import { HistoryPage } from "@/pages/HistoryPage";
 
 function PlaceholderPage({
   title,
@@ -131,26 +135,8 @@ export function App() {
               </GuardedRoute>
             }
           >
-            <Route
-              path="/overview"
-              element={
-                <PlaceholderPage
-                  title="Tổng quan Điều hành"
-                  description="Bảng điều khiển KPI và điểm báo sáng AI (Task 3)."
-                  route="/overview"
-                />
-              }
-            />
-            <Route
-              path="/alerts"
-              element={
-                <PlaceholderPage
-                  title="Trung tâm Cảnh báo"
-                  description="Theo dõi cảnh báo KPI và chuỗi bằng chứng (Task 3)."
-                  route="/alerts"
-                />
-              }
-            />
+            <Route path="/overview" element={<OverviewPage />} />
+            <Route path="/alerts" element={<AlertsPage />} />
             <Route
               path="/chat"
               element={
@@ -161,26 +147,8 @@ export function App() {
                 />
               }
             />
-            <Route
-              path="/actions"
-              element={
-                <PlaceholderPage
-                  title="Kế hoạch Hành động"
-                  description="Quản lý đầu việc theo dõi và xử lý cảnh báo (Task 3)."
-                  route="/actions"
-                />
-              }
-            />
-            <Route
-              path="/history"
-              element={
-                <PlaceholderPage
-                  title="Lịch sử Truy vấn"
-                  description="Tra cứu các câu hỏi phân tích đã thực hiện (Task 3)."
-                  route="/history"
-                />
-              }
-            />
+            <Route path="/actions" element={<ActionsPage />} />
+            <Route path="/history" element={<HistoryPage />} />
             <Route
               path="/admin"
               element={
