@@ -50,6 +50,16 @@ class TrendAnomaly(BaseModel):
     mom_growth: float | None = None
 
 
+class RelatedKpiMetric(BaseModel):
+    """Snapshot of a related KPI in the same topic cluster for cross-metric comparison."""
+
+    kpi_key: str
+    ten: str
+    value: float
+    unit: str
+    level: Literal["binh_thuong", "canh_bao", "nghiem_trong"] = "binh_thuong"
+
+
 class Trend(BaseModel):
     """Structured trend analysis output over historical periods."""
 
@@ -59,6 +69,7 @@ class Trend(BaseModel):
     mom_growth: float | None = None
     yoy_growth: float | None = None
     anomalies: list[TrendAnomaly] = Field(default_factory=list)
+    related_kpis: list[RelatedKpiMetric] = Field(default_factory=list)
     summary_text: str = ""
     source_query_id: str
 

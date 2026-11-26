@@ -284,3 +284,77 @@ def test_filter_approved_actions():
     assert has_unapproved is True
     assert len(filtered) == 1
     assert "Tạm dừng giải ngân" in filtered[0]
+
+
+# ==============================================================================
+# 6. Multi-KPI Topic Correlation & M-08 Grounding for Related KPIs
+# ==============================================================================
+
+
+def test_load_related_topic_kpis_combines_same_topic_and_enforces_rbac():
+    from app.agents.trend_agent import analyze_kpi_trend, load_related_topic_kpis
+
+    # 1. CEO querying du_no_ngan_han gets related D1 credit/debt KPIs (including ty_le_su_dung_han_muc)
+    related_d1 = load_related_topic_kpis("du_no_ngan_han", role="ceo", data_profile="real")
+    rel_keys_d1 = [r.kpi_key for r in related_d1]
+    assert "ty_le_su_dung_han_muc" in rel_keys_d1
+    assert "du_no_ngan_han" not in rel_keys_d1
+    assert len(related_d1) <= 3
+
+    # 2. quan_ly_kho querying gia_tri_hang_ton_kho ONLY gets related KPIs on ai_v_ton_kho (never ai_v_bctc)
+    related_kho = load_related_topic_kpis("gia_tri_hang_ton_kho", role="quan_ly_kho", data_profile="real")
+    rel_keys_kho = [r.kpi_key for r in related_kho]
+    assert "so_luong_hang_ton_kho" in rel_keys_kho
+    assert "ty_le_ton_kho_tren_doanh_thu" not in rel_keys_kho  # requires ai_v_bctc
+
+    # 3. analyze_kpi_trend populates trend.related_kpis and mentions correlation in summary_text
+    trend_obj, _, err = analyze_kpi_trend("ty_le_su_dung_han_muc", role="ceo", data_profile="real")
+    assert err is None and trend_obj is not None
+    assert len(trend_obj.related_kpis) >= 1
+    assert "Tương quan chỉ số cùng chủ đề:" in trend_obj.summary_text
+
+
+def test_synthesizer_m08_allows_related_kpi_values():
+    """M-08 numerical grounding allows numbers from trend.related_kpis in LLM summary."""
+    from app.agents.synthesizer import run_synthesizer
+
+    mock_client = MockTextLLMClient(
+        response_text="Dư nợ ngắn hạn đạt 236,07 tỷ VNĐ, tỷ lệ sử dụng hạn mức ở mức 91,82%."
+    )
+    state: ChatState = {
+        "request_id": "req-m08-related",
+        "data_profile": "real",
+        "sql": {
+            "sql": "SELECT du_no_ngan_han FROM ai_views.ai_v_no_vay",
+            "columns": ["du_no_ngan_han"],
+            "rows": [{"du_no_ngan_han": 236065233815.0}],
+            "row_count": 1,
+            "status": "ok",
+            "confidence": 0.92,
+            "source_query_id": "sql-rel-1",
+        },
+        "trend": {
+            "kpi_key": "du_no_ngan_han",
+            "data_coverage": 12,
+            "series": [{"period": "2026-07", "value": 236065233815.0}],
+            "related_kpis": [
+                {
+                    "kpi_key": "ty_le_su_dung_han_muc",
+                    "ten": "Tỷ lệ sử dụng hạn mức",
+                    "value": 0.9182,
+                    "unit": "%",
+                    "level": "nghiem_trong",
+                }
+            ],
+            "source_query_id": "trend-rel-1",
+        },
+        "kpi_keys": ["du_no_ngan_han"],
+        "warnings": [],
+        "errors": [],
+        "trace": [],
+    }
+
+    answer, warnings = run_synthesizer(state, llm_client=mock_client)
+    assert "UNGROUNDED_NUMBER" not in warnings
+    assert "91,82%" in answer.summary
+

@@ -383,6 +383,7 @@ def run_synthesizer(
             allowed_values.extend(explanation_obj.grounded_values)
         if trend_obj:
             allowed_values.extend([p.value for p in trend_obj.series])
+            allowed_values.extend([float(rk.value) for rk in trend_obj.related_kpis])
         for r in sql_state.get("rows", []):
             if isinstance(r, dict):
                 for v in r.values():

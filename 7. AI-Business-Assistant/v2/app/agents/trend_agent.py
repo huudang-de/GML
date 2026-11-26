@@ -8,20 +8,23 @@ Specifications:
 - TC-T3-10: Honest data coverage when data_coverage < 6 (no fabricated growth numbers)
 """
 
+from decimal import Decimal
 import re
 import statistics
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 import uuid
 
 from sqlalchemy.engine import Engine
 
-from app.agents.models import Trend, TrendAnomaly, TrendPoint
-from app.core.security import get_allowed_views
+from app.agents.explainer import format_metric_value
+from app.agents.models import RelatedKpiMetric, Trend, TrendAnomaly, TrendPoint
+from app.core.security import can_access_kpi, get_allowed_views
 from app.core.errors import SqlRejected
 from app.knowledge.loader import (
     get_kpi,
     get_seasonality_insight,
     get_series_query,
+    load_golden_queries,
     load_kpis,
 )
 from app.orchestration.state import ChatState
@@ -272,6 +275,170 @@ def load_kpi_series(
     return series, validated_sql, None
 
 
+_D1_CREDIT_CLUSTER: list[str] = [
+    "du_no_ngan_han",
+    "ty_le_su_dung_han_muc",
+    "han_muc_con_lai",
+    "ltv_ratio",
+    "ty_le_no_tren_tong_nguon_von",
+]
+_D2_INVENTORY_CLUSTER: list[str] = [
+    "gia_tri_hang_ton_kho",
+    "so_luong_hang_ton_kho",
+    "tong_ma_san_pham",
+    "ty_le_ton_kho_tren_doanh_thu",
+]
+_D3_AR_AP_CLUSTER: list[str] = [
+    "gia_tri_phai_thu",
+    "gia_tri_phai_tra",
+    "vong_quay_phai_thu_hien_tai",
+    "tong_so_khach_hang",
+]
+_D4_DEPOSIT_CLUSTER: list[str] = [
+    "tien_va_tuong_duong_tien",
+    "tien_gui_co_ky_han",
+    "lai_suat_tien_gui_binh_quan",
+    "so_luong_hop_dong_tien_gui",
+]
+_D5_CASHFLOW_CLUSTER: list[str] = [
+    "dong_tien_rong",
+    "dong_tien_vao",
+    "dong_tien_ra",
+    "tien_va_tuong_duong_tien",
+]
+
+TOPIC_RELATED_KPIS: dict[str, list[str]] = {
+    # D1 — Tín dụng & Nợ vay
+    "ty_le_su_dung_han_muc": _D1_CREDIT_CLUSTER,
+    "du_no_ngan_han": _D1_CREDIT_CLUSTER,
+    "han_muc_con_lai": _D1_CREDIT_CLUSTER,
+    "han_muc_duoc_cap": _D1_CREDIT_CLUSTER,
+    "ltv_ratio": _D1_CREDIT_CLUSTER,
+    "ty_le_no_tren_tong_nguon_von": _D1_CREDIT_CLUSTER,
+    "du_no_dai_han": _D1_CREDIT_CLUSTER,
+    "han_muc_phe_duyet": _D1_CREDIT_CLUSTER,
+    # D2 — Hàng tồn kho
+    "gia_tri_hang_ton_kho": _D2_INVENTORY_CLUSTER,
+    "so_luong_hang_ton_kho": _D2_INVENTORY_CLUSTER,
+    "tong_ma_san_pham": _D2_INVENTORY_CLUSTER,
+    "ty_le_ton_kho_tren_doanh_thu": _D2_INVENTORY_CLUSTER,
+    "vong_quay_hang_ton_kho": _D2_INVENTORY_CLUSTER,
+    "gia_tri_hang_nhap_khau": _D2_INVENTORY_CLUSTER,
+    # D3 — Phải thu & Phải trả
+    "gia_tri_phai_thu": _D3_AR_AP_CLUSTER,
+    "gia_tri_phai_tra": _D3_AR_AP_CLUSTER,
+    "vong_quay_phai_thu_hien_tai": _D3_AR_AP_CLUSTER,
+    "vong_quay_phai_thu_nam": _D3_AR_AP_CLUSTER,
+    "tong_so_hoa_don": _D3_AR_AP_CLUSTER,
+    "tong_so_khach_hang": _D3_AR_AP_CLUSTER,
+    # D4 — Tiền gửi & Thanh khoản
+    "tien_va_tuong_duong_tien": _D4_DEPOSIT_CLUSTER,
+    "tien_gui_co_ky_han": _D4_DEPOSIT_CLUSTER,
+    "so_luong_hop_dong_tien_gui": _D4_DEPOSIT_CLUSTER,
+    "lai_suat_tien_gui_binh_quan": _D4_DEPOSIT_CLUSTER,
+    "thu_nhap_lai_tien_gui": _D4_DEPOSIT_CLUSTER,
+    # D5 — Dòng tiền
+    "dong_tien_rong": _D5_CASHFLOW_CLUSTER,
+    "dong_tien_vao": _D5_CASHFLOW_CLUSTER,
+    "dong_tien_ra": _D5_CASHFLOW_CLUSTER,
+}
+
+
+def _extract_scalar_from_row(row: dict[str, Any], value_column: str | None = None) -> float | None:
+    """Extract a numeric scalar value from a SQL result row."""
+    if value_column and value_column in row:
+        raw_val = row[value_column]
+        if isinstance(raw_val, (int, float, Decimal)) and not isinstance(raw_val, bool):
+            return float(raw_val)
+    for raw_val in row.values():
+        if isinstance(raw_val, (int, float, Decimal)) and not isinstance(raw_val, bool):
+            return float(raw_val)
+    return None
+
+
+def _evaluate_level(value: float, thresholds: dict[str, str] | None) -> Literal["binh_thuong", "canh_bao", "nghiem_trong"]:
+    """Evaluate threshold level for a KPI value using check_threshold."""
+    th = thresholds or {}
+    nt_expr = th.get("nghiem_trong")
+    cb_expr = th.get("canh_bao")
+    if nt_expr and check_threshold(value, nt_expr):
+        return "nghiem_trong"
+    if cb_expr and check_threshold(value, cb_expr):
+        return "canh_bao"
+    return "binh_thuong"
+
+
+def load_related_topic_kpis(
+    primary_kpi: str,
+    role: str = "ceo",
+    data_profile: str = "real",
+    engine: Engine | None = None,
+    max_related: int = 3,
+) -> list[RelatedKpiMetric]:
+    """Load up to max_related KPIs in the same topic cluster, enforcing RBAC via can_access_kpi."""
+    candidates = TOPIC_RELATED_KPIS.get(primary_kpi, [])
+    if not candidates or max_related <= 0:
+        return []
+
+    kpis = load_kpis()
+    golden_map = {gq.id: gq for gq in load_golden_queries()}
+    allowed_views = get_allowed_views(role)
+    active_engine = engine or get_ro_engine(profile=data_profile)
+
+    related: list[RelatedKpiMetric] = []
+    for rel_key in candidates:
+        if rel_key == primary_kpi:
+            continue
+        if not can_access_kpi(role, rel_key):
+            continue
+
+        kpi_def = kpis.get(rel_key)
+        if kpi_def is None:
+            continue
+
+        scalar_val: float | None = None
+        gq = golden_map.get(kpi_def.golden_ref) if kpi_def.golden_ref else None
+        if gq is not None and gq.sql_text:
+            try:
+                validated_sql = validate(gq.sql_text, allowed_tables=allowed_views)
+                exec_res = execute_validated_sql(validated_sql, engine=active_engine)
+                if not exec_res.error and exec_res.rows and isinstance(exec_res.rows[0], dict):
+                    scalar_val = _extract_scalar_from_row(exec_res.rows[0], gq.value_column)
+            except Exception:
+                scalar_val = None
+
+        if scalar_val is None:
+            try:
+                series, _, err = load_kpi_series(
+                    kpi_key=rel_key,
+                    role=role,
+                    data_profile=data_profile,
+                    engine=active_engine,
+                )
+                if not err and series:
+                    scalar_val = float(series[-1].value)
+            except Exception:
+                scalar_val = None
+
+        if scalar_val is None:
+            continue
+
+        level = _evaluate_level(scalar_val, kpi_def.nguong)
+        related.append(
+            RelatedKpiMetric(
+                kpi_key=rel_key,
+                ten=kpi_def.ten,
+                value=scalar_val,
+                unit=kpi_def.don_vi,
+                level=level,
+            )
+        )
+        if len(related) >= max_related:
+            break
+
+    return related
+
+
 def analyze_kpi_trend(
     kpi_key: str,
     role: str = "ceo",
@@ -384,6 +551,24 @@ def analyze_kpi_trend(
     if anomalies:
         summary_text += f" Phát hiện {len(anomalies)} kỳ có biến động bất thường."
 
+    related_kpis = load_related_topic_kpis(
+        primary_kpi=kpi_key,
+        role=role,
+        data_profile=data_profile,
+        engine=engine,
+    )
+    if related_kpis:
+        rel_parts: list[str] = []
+        for rk in related_kpis:
+            val_str = format_metric_value(rk.value, rk.unit).strip()
+            if rk.level == "nghiem_trong":
+                rel_parts.append(f"{rk.ten}: {val_str} [Nghiêm trọng]")
+            elif rk.level == "canh_bao":
+                rel_parts.append(f"{rk.ten}: {val_str} [Cảnh báo]")
+            else:
+                rel_parts.append(f"{rk.ten}: {val_str}")
+        summary_text += " Tương quan chỉ số cùng chủ đề: " + "; ".join(rel_parts) + "."
+
     trend_obj = Trend(
         kpi_key=kpi_key,
         data_coverage=data_coverage,
@@ -391,6 +576,7 @@ def analyze_kpi_trend(
         mom_growth=mom_growth,
         yoy_growth=yoy_growth,
         anomalies=anomalies,
+        related_kpis=related_kpis,
         summary_text=summary_text,
         source_query_id=source_query_id,
     )
