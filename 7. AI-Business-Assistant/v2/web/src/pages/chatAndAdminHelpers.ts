@@ -4,6 +4,7 @@ import type {
   AdminUserItem,
   AuthEventItem,
   DataProfile,
+  RelatedKpiLevel,
   UserRole,
 } from "@/lib/types";
 import {
@@ -57,6 +58,14 @@ export interface ChatExplanation {
   narrative?: string;
 }
 
+export interface ChatRelatedKpiItem {
+  kpiKey: string;
+  name: string;
+  value: number;
+  unit: string;
+  level: RelatedKpiLevel;
+}
+
 export interface ParsedChatAnswer {
   summary: string;
   figures: ChatFigureItem[];
@@ -64,6 +73,7 @@ export interface ParsedChatAnswer {
   series: NormalizedSeriesPoint[];
   chartUnit: string | null;
   trendSummary: string | null;
+  relatedKpis: ChatRelatedKpiItem[];
   anomalies: ChatAnomaly[];
   adviceGroups: ChatAdviceGroup[];
   approvedActions: ChatApprovedAction[];
@@ -85,6 +95,13 @@ function asRecord(val: unknown): Record<string, unknown> | null {
 function normalizeLevel(val: unknown): ActionLevel {
   const s = typeof val === "string" ? val.trim().toLowerCase() : "";
   return s === "nghiem_trong" || s === "critical" ? "nghiem_trong" : "canh_bao";
+}
+
+function normalizeRelatedKpiLevel(val: unknown): RelatedKpiLevel {
+  const s = typeof val === "string" ? val.trim().toLowerCase() : "";
+  if (s === "nghiem_trong" || s === "critical") return "nghiem_trong";
+  if (s === "canh_bao" || s === "warning") return "canh_bao";
+  return "binh_thuong";
 }
 
 function extractTableRows(answer: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -133,6 +150,7 @@ export function parseChatAnswer(
       series: [],
       chartUnit: null,
       trendSummary: null,
+      relatedKpis: [],
       anomalies: [],
       adviceGroups: [],
       approvedActions: [],
@@ -197,6 +215,38 @@ export function parseChatAnswer(
     typeof trendObj?.summary_text === "string" && trendObj.summary_text.trim()
       ? trendObj.summary_text
       : null;
+
+  // Related KPIs in the same topic cluster
+  const rawRelatedKpis = Array.isArray(trendObj?.related_kpis)
+    ? trendObj.related_kpis
+    : [];
+  const relatedKpis: ChatRelatedKpiItem[] = [];
+  for (const item of rawRelatedKpis) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const kpiKey = typeof rec.kpi_key === "string" ? rec.kpi_key.trim() : "";
+    if (!kpiKey) continue;
+    const rawVal = rec.value;
+    const numVal =
+      typeof rawVal === "number" && Number.isFinite(rawVal)
+        ? rawVal
+        : typeof rawVal === "string" && rawVal.trim() !== "" && Number.isFinite(Number(rawVal))
+          ? Number(rawVal)
+          : null;
+    if (numVal === null) continue;
+    const name =
+      (typeof rec.ten === "string" && rec.ten.trim() ? rec.ten.trim() : null) ??
+      (typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : null) ??
+      kpiKey;
+    const unit = typeof rec.unit === "string" ? rec.unit : "";
+    relatedKpis.push({
+      kpiKey,
+      name,
+      value: numVal,
+      unit,
+      level: normalizeRelatedKpiLevel(rec.level),
+    });
+  }
 
   // Anomalies
   const rawAnomalies = Array.isArray(trendObj?.anomalies)
@@ -363,6 +413,7 @@ export function parseChatAnswer(
     series,
     chartUnit,
     trendSummary,
+    relatedKpis,
     anomalies,
     adviceGroups,
     approvedActions,

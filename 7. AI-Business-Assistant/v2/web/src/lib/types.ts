@@ -153,6 +153,16 @@ export interface ChatRequest {
   data_profile?: DataProfile | null;
 }
 
+export type RelatedKpiLevel = "binh_thuong" | "canh_bao" | "nghiem_trong";
+
+export interface RelatedKpiMetric {
+  kpi_key: string;
+  ten: string;
+  value: number;
+  unit: string;
+  level: RelatedKpiLevel;
+}
+
 export interface ChatResponse {
   session_id: string;
   answer: Record<string, unknown>;

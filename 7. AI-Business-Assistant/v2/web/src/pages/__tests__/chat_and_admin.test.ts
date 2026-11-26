@@ -146,6 +146,66 @@ describe("Chat helpers", () => {
       "Câu hỏi 2",
     ]);
   });
+
+  it("extracts trend.related_kpis into parsed.relatedKpis with kpiKey, name, value, unit, level", () => {
+    const parsed = parseChatAnswer({
+      summary: "Dư nợ ngắn hạn hiện tại là 236,42 Tỷ ₫.",
+      trend: {
+        kpi_key: "du_no_ngan_han",
+        series: [{ period: "2026-07", value: 236_420_000_000 }],
+        related_kpis: [
+          {
+            kpi_key: "ty_le_su_dung_han_muc",
+            ten: "Tỷ lệ sử dụng hạn mức",
+            value: 91.82,
+            unit: "%",
+            level: "nghiem_trong",
+          },
+          {
+            kpi_key: "han_muc_con_lai",
+            ten: "Hạn mức còn lại",
+            value: 15_800_000_000,
+            unit: "VND",
+            level: "canh_bao",
+          },
+          {
+            kpi_key: "ltv_ratio",
+            ten: "Tỷ lệ LTV",
+            value: 68.5,
+            unit: "%",
+            level: "binh_thuong",
+          },
+        ],
+      },
+    });
+
+    expect(parsed.relatedKpis).toEqual([
+      {
+        kpiKey: "ty_le_su_dung_han_muc",
+        name: "Tỷ lệ sử dụng hạn mức",
+        value: 91.82,
+        unit: "%",
+        level: "nghiem_trong",
+      },
+      {
+        kpiKey: "han_muc_con_lai",
+        name: "Hạn mức còn lại",
+        value: 15_800_000_000,
+        unit: "VND",
+        level: "canh_bao",
+      },
+      {
+        kpiKey: "ltv_ratio",
+        name: "Tỷ lệ LTV",
+        value: 68.5,
+        unit: "%",
+        level: "binh_thuong",
+      },
+    ]);
+
+    const emptyParsed = parseChatAnswer({ summary: "Không có dữ liệu tương quan." });
+    expect(emptyParsed.relatedKpis).toEqual([]);
+  });
 });
 
 describe("Admin helpers", () => {

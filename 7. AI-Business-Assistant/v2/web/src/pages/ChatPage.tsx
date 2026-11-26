@@ -43,7 +43,7 @@ import {
 } from "@/components/ui/table";
 import { useAuth } from "@/context/AuthContext";
 import { apiClient, ApiClientError } from "@/lib/api";
-import type { ActionLevel, KpiValueResponse } from "@/lib/types";
+import type { ActionLevel, KpiValueResponse, RelatedKpiLevel } from "@/lib/types";
 import { cn, formatPct, formatViDateTime } from "@/lib/utils";
 import { formatKpiValue } from "@/pages/businessHelpers";
 import {
@@ -127,6 +127,15 @@ function renderInlineFormatting(line: string): React.ReactNode {
     return <React.Fragment key={idx}>{part}</React.Fragment>;
   });
 }
+
+const RELATED_KPI_LEVEL_META: Record<
+  RelatedKpiLevel,
+  { label: string; variant: "destructive" | "warning" | "success" }
+> = {
+  nghiem_trong: { label: "Nghiêm trọng", variant: "destructive" },
+  canh_bao: { label: "Cảnh báo", variant: "warning" },
+  binh_thuong: { label: "Bình thường", variant: "success" },
+};
 
 function formatTableCellValue(val: unknown): string {
   if (val === null || val === undefined) return "—";
@@ -690,6 +699,53 @@ export function ChatPage() {
                           height={240}
                           unit={parsed.chartUnit}
                         />
+                      </div>
+                    )}
+
+                    {/* Multi-KPI Topic Correlation Strip */}
+                    {parsed && parsed.relatedKpis.length > 0 && (
+                      <div className="space-y-2 rounded-md border border-border bg-slate-50/60 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            Tương quan KPI cùng chủ đề
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            Nhấn vào thẻ để hỏi sâu hơn
+                          </span>
+                        </div>
+                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                          {parsed.relatedKpis.map((item) => {
+                            const levelMeta = RELATED_KPI_LEVEL_META[item.level];
+                            return (
+                              <button
+                                key={item.kpiKey}
+                                type="button"
+                                disabled={isSending}
+                                onClick={() =>
+                                  void sendQuery(
+                                    `Phân tích chi tiết chỉ số ${item.name} (${item.kpiKey}), xu hướng gần đây và các cảnh báo liên quan.`
+                                  )
+                                }
+                                className="flex flex-col justify-between gap-1.5 rounded-md border border-border bg-card p-2.5 text-left transition-colors hover:border-primary/40 hover:bg-primary/5 disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <span className="line-clamp-2 text-xs font-medium text-muted-foreground">
+                                    {item.name}
+                                  </span>
+                                  <Badge
+                                    variant={levelMeta.variant}
+                                    className="shrink-0 px-1.5 py-0 text-[10px]"
+                                  >
+                                    {levelMeta.label}
+                                  </Badge>
+                                </div>
+                                <div className="font-mono text-base font-bold tabular-nums text-foreground">
+                                  {formatKpiValue(item.value, item.unit)}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
 

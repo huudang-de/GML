@@ -222,3 +222,34 @@ def test_top_10_inventory_rbac_blocked_for_ke_toan_truong():
     assert ans.get("figures") == []
     assert ans.get("table") == []
     assert ans.get("confidence", 0.0) == 0.0
+
+
+def test_single_kpi_query_combines_related_topic_kpis_and_cross_advice():
+    """Single-KPI query correlates same-topic KPIs and triggers cross-KPI advisor rules."""
+    graph = build_analytical_graph()
+    out = graph.invoke(
+        {
+            "request_id": "int-multi-kpi-ceo",
+            "user": {"id": "usr_ceo", "role": "ceo"},
+            "session_id": "sess-int-06",
+            "query": "Dư nợ ngắn hạn hiện tại là bao nhiêu?",
+            "data_profile": "real",
+            "warnings": [],
+            "errors": [],
+            "trace": [],
+        }
+    )
+
+    answer = out.get("answer", {})
+    trend = answer.get("trend") or {}
+    related_kpis = trend.get("related_kpis") or []
+    related_keys = [rk.get("kpi_key") for rk in related_kpis if isinstance(rk, dict)]
+    assert "ty_le_su_dung_han_muc" in related_keys
+
+    advice_list = answer.get("advice") or []
+    assert any(
+        isinstance(adv, dict)
+        and adv.get("kpi_key") == "ty_le_su_dung_han_muc"
+        and adv.get("level") == "nghiem_trong"
+        for adv in advice_list
+    )
