@@ -271,8 +271,16 @@ def test_post_actions_accepts_cross_kpi_related_advice_and_sop_playbook():
     app = create_app(settings=cfg)
     app_engine = get_app_engine(app_uri=cfg.get_app_uri("real"))
     iam_engine = get_iam_engine(app_uri=cfg.get_app_uri("real"))
-    iam_service.seed_default_demo_users(iam_engine)
-    raw_token, sess = iam_service.create_session(iam_engine, "usr_ceo")
+    temp_uname = f"ceo_cross_{uuid.uuid4().hex[:8]}"
+    ceo_user, _ = iam_service.create_user(
+        iam_engine,
+        username=temp_uname,
+        display_name="CEO Cross KPI Test",
+        role="ceo",
+        allowed_profiles=["real", "synth"],
+    )
+    ceo_uid = ceo_user["user_id"]
+    raw_token, _ = iam_service.create_session(iam_engine, ceo_uid)
     headers = {"Authorization": f"Bearer {raw_token}"}
 
     req_id = f"req-cross-act-{uuid.uuid4().hex[:8]}"
@@ -320,13 +328,13 @@ def test_post_actions_accepts_cross_kpi_related_advice_and_sop_playbook():
                     session_id, user_id, query, standalone_query, intent, kpi_keys,
                     sql_query, answer, confidence, request_id
                 ) VALUES (
-                    'sess-cross-act', 'usr_ceo', 'Dư nợ ngắn hạn?', 'Dư nợ ngắn hạn?',
+                    'sess-cross-act', :uid, 'Dư nợ ngắn hạn?', 'Dư nợ ngắn hạn?',
                     'sql_only', ARRAY['du_no_ngan_han'], 'SELECT 1;',
                     CAST(:answer_json AS jsonb), 0.95, :req_id
                 )
                 """
             ),
-            {"answer_json": json.dumps(answer_payload), "req_id": req_id},
+            {"uid": ceo_uid, "answer_json": json.dumps(answer_payload), "req_id": req_id},
         )
 
     try:
@@ -363,3 +371,7 @@ def test_post_actions_accepts_cross_kpi_related_advice_and_sop_playbook():
             conn.execute(sa.text("DELETE FROM app.action_item WHERE source_ref = :rid"), {"rid": req_id})
             conn.execute(sa.text("DELETE FROM app.chat_turn WHERE request_id = :rid"), {"rid": req_id})
         iam_service.revoke_session(iam_engine, raw_token)
+        with iam_engine.begin() as conn:
+            conn.execute(sa.text("DELETE FROM iam.user_session WHERE user_id = :uid"), {"uid": ceo_uid})
+            conn.execute(sa.text("DELETE FROM iam.auth_event WHERE user_id = :uid"), {"uid": ceo_uid})
+            conn.execute(sa.text("DELETE FROM iam.app_user WHERE user_id = :uid"), {"uid": ceo_uid})
