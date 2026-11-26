@@ -7,6 +7,7 @@ import {
   filterAuthEvents,
   formatAllowedProfiles,
   formatAuthEventDetail,
+  formatRelatedKpiValue,
   getAdminUserStatus,
   parseChatAnswer,
   resolveInitialChatQuery,
@@ -205,6 +206,11 @@ describe("Chat helpers", () => {
 
     const emptyParsed = parseChatAnswer({ summary: "Không có dữ liệu tương quan." });
     expect(emptyParsed.relatedKpis).toEqual([]);
+
+    expect(formatRelatedKpiValue(0.9182, "%")).toBe("91,8%");
+    expect(formatRelatedKpiValue(0.045, "%")).toBe("4,5%");
+    expect(formatRelatedKpiValue(91.82, "%")).toBe("91,8%");
+    expect(formatRelatedKpiValue(15_800_000_000, "VND")).toBe("15,80 Tỷ ₫");
   });
 });
 

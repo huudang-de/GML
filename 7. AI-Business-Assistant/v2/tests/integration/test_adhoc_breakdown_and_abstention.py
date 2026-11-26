@@ -253,3 +253,113 @@ def test_single_kpi_query_combines_related_topic_kpis_and_cross_advice():
         and adv.get("level") == "nghiem_trong"
         for adv in advice_list
     )
+
+
+def test_post_actions_accepts_cross_kpi_related_advice_and_sop_playbook():
+    """POST /v1/actions accepts both cross-KPI related_kpis advice and SOP-01..04 playbook actions."""
+    import json
+    import uuid
+    from fastapi.testclient import TestClient
+    import sqlalchemy as sa
+
+    from app.api.main import create_app
+    from app.core.config import get_settings
+    from app.services import iam_service
+    from db.apply_db import get_app_engine, get_iam_engine
+
+    cfg = get_settings()
+    app = create_app(settings=cfg)
+    app_engine = get_app_engine(app_uri=cfg.get_app_uri("real"))
+    iam_engine = get_iam_engine(app_uri=cfg.get_app_uri("real"))
+    iam_service.seed_default_demo_users(iam_engine)
+    raw_token, sess = iam_service.create_session(iam_engine, "usr_ceo")
+    headers = {"Authorization": f"Bearer {raw_token}"}
+
+    req_id = f"req-cross-act-{uuid.uuid4().hex[:8]}"
+    answer_payload = {
+        "summary": "Dư nợ ngắn hạn 236 tỷ",
+        "trend": {
+            "kpi_key": "du_no_ngan_han",
+            "related_kpis": [
+                {
+                    "kpi_key": "ty_le_su_dung_han_muc",
+                    "ten": "Tỷ lệ sử dụng hạn mức",
+                    "value": 0.9182,
+                    "unit": "%",
+                    "level": "nghiem_trong",
+                }
+            ],
+        },
+        "advice": [
+            {
+                "kpi_key": "ty_le_su_dung_han_muc",
+                "level": "nghiem_trong",
+                "actions": [
+                    "Kích hoạt phương án khẩn cấp: ngừng toàn bộ các khoản giải ngân mới chưa cấp thiết."
+                ],
+                "authority_role": "ceo",
+                "disclaimer": "Gợi ý tham khảo từ quy tắc nghiệp vụ, cần người có thẩm quyền quyết định",
+            },
+            {
+                "kpi_key": "SOP-01: Cash Crunch SOP",
+                "level": "nghiem_trong",
+                "actions": [
+                    "Kích hoạt chính sách chiết khấu thanh toán sớm 1.0 - 1.5% đối với các đại lý nợ lớn trong hạn để khuyến khích nộp tiền mặt ngay."
+                ],
+                "authority_role": "ceo",
+                "disclaimer": "Gợi ý tham khảo từ quy tắc nghiệp vụ, cần người có thẩm quyền quyết định",
+            },
+        ],
+    }
+
+    with app_engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                """
+                INSERT INTO app.chat_turn (
+                    session_id, user_id, query, standalone_query, intent, kpi_keys,
+                    sql_query, answer, confidence, request_id
+                ) VALUES (
+                    'sess-cross-act', 'usr_ceo', 'Dư nợ ngắn hạn?', 'Dư nợ ngắn hạn?',
+                    'sql_only', ARRAY['du_no_ngan_han'], 'SELECT 1;',
+                    CAST(:answer_json AS jsonb), 0.95, :req_id
+                )
+                """
+            ),
+            {"answer_json": json.dumps(answer_payload), "req_id": req_id},
+        )
+
+    try:
+        with TestClient(app) as client:
+            r1 = client.post(
+                "/v1/actions?profile=real",
+                headers=headers,
+                json={
+                    "source_type": "chat",
+                    "source_ref": req_id,
+                    "kpi_key": "ty_le_su_dung_han_muc",
+                    "level": "nghiem_trong",
+                    "title": "Kích hoạt phương án khẩn cấp: ngừng toàn bộ các khoản giải ngân mới chưa cấp thiết.",
+                },
+            )
+            assert r1.status_code == 201, r1.text
+            assert r1.json()["kpi_key"] == "ty_le_su_dung_han_muc"
+
+            r2 = client.post(
+                "/v1/actions?profile=real",
+                headers=headers,
+                json={
+                    "source_type": "chat",
+                    "source_ref": req_id,
+                    "kpi_key": "SOP-01: Cash Crunch SOP",
+                    "level": "nghiem_trong",
+                    "title": "Kích hoạt chính sách chiết khấu thanh toán sớm 1.0 - 1.5% đối với các đại lý nợ lớn trong hạn để khuyến khích nộp tiền mặt ngay.",
+                },
+            )
+            assert r2.status_code == 201, r2.text
+            assert r2.json()["kpi_key"] == "dong_tien_rong"
+    finally:
+        with app_engine.begin() as conn:
+            conn.execute(sa.text("DELETE FROM app.action_item WHERE source_ref = :rid"), {"rid": req_id})
+            conn.execute(sa.text("DELETE FROM app.chat_turn WHERE request_id = :rid"), {"rid": req_id})
+        iam_service.revoke_session(iam_engine, raw_token)

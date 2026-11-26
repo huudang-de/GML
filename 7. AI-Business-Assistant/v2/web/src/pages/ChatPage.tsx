@@ -48,6 +48,7 @@ import { cn, formatPct, formatViDateTime } from "@/lib/utils";
 import { formatKpiValue } from "@/pages/businessHelpers";
 import {
   buildQuickAskChips,
+  formatRelatedKpiValue,
   parseChatAnswer,
   resolveInitialChatQuery,
   type ChatApprovedAction,
@@ -56,6 +57,7 @@ import {
 
 export {
   buildQuickAskChips,
+  formatRelatedKpiValue,
   parseChatAnswer,
   resolveInitialChatQuery,
 } from "@/pages/chatAndAdminHelpers";
@@ -740,7 +742,7 @@ export function ChatPage() {
                                   </Badge>
                                 </div>
                                 <div className="font-mono text-base font-bold tabular-nums text-foreground">
-                                  {formatKpiValue(item.value, item.unit)}
+                                  {formatRelatedKpiValue(item.value, item.unit)}
                                 </div>
                               </button>
                             );

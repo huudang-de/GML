@@ -14,6 +14,7 @@ Specifications:
 """
 
 from datetime import datetime
+import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -83,6 +84,48 @@ def _row_to_action_item(row: Any, warnings: list[str]) -> ActionItem:
     )
 
 
+def _resolve_playbook_kpi(kpi_or_sop_key: str) -> str | None:
+    """Resolve an SOP playbook label (e.g. 'SOP-01: Cash Crunch SOP') to its underlying KPI key."""
+    from app.knowledge.loader import load_cfo_playbooks
+
+    playbooks = load_cfo_playbooks().get("playbooks", {})
+    if not isinstance(playbooks, dict):
+        return None
+    for pb_id, pb in playbooks.items():
+        if not isinstance(pb, dict):
+            continue
+        pb_label = f"{pb_id}: {pb.get('name', 'Playbook')}"
+        if kpi_or_sop_key in (pb_id, pb_label):
+            underlying = pb.get("kpi_key")
+            return str(underlying) if underlying else None
+    return None
+
+
+def _extract_chat_turn_kpis(turn_kpis: Any, raw_answer: Any) -> set[str]:
+    """Collect all KPI/SOP keys surfaced in a chat turn (primary, advice, and related_kpis)."""
+    allowed: set[str] = set(turn_kpis or [])
+    ans = raw_answer
+    if isinstance(ans, str):
+        try:
+            ans = json.loads(ans)
+        except Exception:
+            ans = None
+    if not isinstance(ans, dict):
+        return allowed
+
+    for adv in ans.get("advice") or []:
+        if isinstance(adv, dict) and adv.get("kpi_key"):
+            allowed.add(str(adv["kpi_key"]))
+
+    trend = ans.get("trend")
+    if isinstance(trend, dict):
+        for rk in trend.get("related_kpis") or []:
+            if isinstance(rk, dict) and rk.get("kpi_key"):
+                allowed.add(str(rk["kpi_key"]))
+
+    return allowed
+
+
 @router.post("", response_model=ActionItem, status_code=201)
 def create_action(
     payload: ActionCreateRequest,
@@ -98,10 +141,11 @@ def create_action(
 
     # Audit privacy constraint: NEVER include title or note in audit log query!
     audit_query = f"POST /v1/actions kpi={payload.kpi_key} source={payload.source_type}:{payload.source_ref}"
+    effective_kpi_key = _resolve_playbook_kpi(payload.kpi_key) or payload.kpi_key
 
     # 1. Check KPI existence first (Ruling #3)
     try:
-        get_kpi(payload.kpi_key)
+        get_kpi(effective_kpi_key)
     except KeyError:
         write_audit_log(
             engine=app_engine,
@@ -117,7 +161,7 @@ def create_action(
         )
 
     # 2. Check RBAC next
-    if not can_access_kpi(user.role, payload.kpi_key):
+    if not can_access_kpi(user.role, effective_kpi_key):
         write_audit_log(
             engine=app_engine,
             user_id=user.user_id,
@@ -151,7 +195,7 @@ def create_action(
 
         stmt = sa.text("SELECT id, kpi_key FROM app.alert_event WHERE id = :aid AND kpi_key = :kpi_key")
         with app_engine.connect() as conn:
-            alert_row = conn.execute(stmt, {"aid": alert_id, "kpi_key": payload.kpi_key}).fetchone()
+            alert_row = conn.execute(stmt, {"aid": alert_id, "kpi_key": effective_kpi_key}).fetchone()
 
         if not alert_row:
             write_audit_log(
@@ -169,7 +213,7 @@ def create_action(
 
     elif payload.source_type == "chat":
         stmt = sa.text("""
-            SELECT request_id, user_id, kpi_keys
+            SELECT request_id, user_id, kpi_keys, answer
             FROM app.chat_turn
             WHERE request_id = :rid AND user_id = :uid
         """)
@@ -190,8 +234,8 @@ def create_action(
                 message=f"Lượt trao đổi chat '{payload.source_ref}' không tồn tại hoặc không thuộc quyền sở hữu.",
             )
 
-        turn_kpis = chat_row.kpi_keys or []
-        if payload.kpi_key not in turn_kpis:
+        allowed_turn_kpis = _extract_chat_turn_kpis(chat_row.kpi_keys, chat_row.answer)
+        if payload.kpi_key not in allowed_turn_kpis and effective_kpi_key not in allowed_turn_kpis:
             write_audit_log(
                 engine=app_engine,
                 user_id=user.user_id,
@@ -243,7 +287,7 @@ def create_action(
                 insert_stmt,
                 {
                     "title": canonical_title,
-                    "kpi_key": payload.kpi_key,
+                    "kpi_key": effective_kpi_key,
                     "level": payload.level,
                     "source_type": payload.source_type,
                     "source_ref": payload.source_ref,

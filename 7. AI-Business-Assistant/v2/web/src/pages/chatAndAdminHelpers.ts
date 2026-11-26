@@ -8,6 +8,7 @@ import type {
   UserRole,
 } from "@/lib/types";
 import {
+  formatKpiValue,
   normalizeSeries,
   type NormalizedSeriesPoint,
 } from "@/pages/businessHelpers";
@@ -102,6 +103,23 @@ function normalizeRelatedKpiLevel(val: unknown): RelatedKpiLevel {
   if (s === "nghiem_trong" || s === "critical") return "nghiem_trong";
   if (s === "canh_bao" || s === "warning") return "canh_bao";
   return "binh_thuong";
+}
+
+export function formatRelatedKpiValue(
+  value: number | null | undefined,
+  unit: string | null | undefined
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const normUnit = (unit ?? "").trim().toLowerCase();
+  const isPctUnit =
+    normUnit === "%" ||
+    normUnit === "pct" ||
+    normUnit.includes("phần trăm") ||
+    normUnit.includes("tỷ lệ");
+  const normalizedVal = isPctUnit && Math.abs(value) <= 1.0 ? value * 100.0 : value;
+  return formatKpiValue(normalizedVal, unit);
 }
 
 function extractTableRows(answer: Record<string, unknown>): Array<Record<string, unknown>> {
