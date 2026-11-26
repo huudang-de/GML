@@ -278,6 +278,7 @@ def test_post_actions_accepts_cross_kpi_related_advice_and_sop_playbook():
         display_name="CEO Cross KPI Test",
         role="ceo",
         allowed_profiles=["real", "synth"],
+        must_change_password=False,
     )
     ceo_uid = ceo_user["user_id"]
     raw_token, _ = iam_service.create_session(iam_engine, ceo_uid)
