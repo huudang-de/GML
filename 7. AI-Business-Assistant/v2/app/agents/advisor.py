@@ -7,6 +7,7 @@ Specifications:
 - CFO Playbooks (SOP-01..04) integration with authority role mapping
 """
 
+from decimal import Decimal
 import re
 from typing import Any, Callable, Literal
 import unicodedata
@@ -24,6 +25,15 @@ from app.knowledge.loader import (
 from app.orchestration.state import ChatState
 
 MANDATORY_DISCLAIMER = "Gợi ý tham khảo từ quy tắc nghiệp vụ, cần người có thẩm quyền quyết định"
+
+_SQL_COLUMN_KPI_ALIASES: dict[str, str] = {
+    "total_value": "gia_tri_hang_ton_kho",
+    "quantity": "so_luong_hang_ton_kho",
+    "tong_tien_gui": "tien_gui_co_ky_han",
+    "du_no_goc": "du_no_ngan_han",
+    "gia_tri_phai_thu": "gia_tri_phai_thu",
+    "gia_tri_phai_tra": "gia_tri_phai_tra",
+}
 
 
 def _normalize_text(text: str) -> str:
@@ -119,26 +129,39 @@ def resolve_approved_action(
     level: str,
     text: str,
 ) -> tuple[str, str] | None:
-    """Resolve an action string against approved business rule actions for a given KPI and level.
+    """Resolve an action string against approved business rule or CFO playbook actions.
 
     Specifications:
-    - TC-T3-11: Strict allowlist matching against business rules actions.
+    - TC-T3-11: Strict allowlist matching against business rules and SOP-01..04 actions.
     - Normalizes both target text and approved actions with _normalize_text.
     - Returns (canonical_action, authority_role) if strictly matched.
-    - Returns None if no rule exists, text is empty, or action is unapproved.
+    - Returns None if no rule/playbook exists, text is empty, or action is unapproved.
     """
-    try:
-        rule = get_business_actions(kpi_key, level)
-    except KeyError:
-        return None
-
     norm_text = _normalize_text(text)
     if not norm_text:
         return None
 
-    for act in rule.get("actions", []):
-        if _normalize_text(act) == norm_text:
-            return (act, rule["authority_role"])
+    try:
+        rule = get_business_actions(kpi_key, level)
+        for act in rule.get("actions", []):
+            if _normalize_text(act) == norm_text:
+                return (act, rule["authority_role"])
+    except KeyError:
+        pass
+
+    playbooks = load_cfo_playbooks().get("playbooks", {})
+    for pb in playbooks.values():
+        if not isinstance(pb, dict):
+            continue
+        pb_id = pb.get("id", "")
+        pb_name = pb.get("name", "")
+        explicit_pb_match = kpi_key in {f"{pb_id}: {pb_name}", pb_id}
+        kpi_match = pb.get("kpi_key") == kpi_key and pb.get("level") == level
+        if not (explicit_pb_match or kpi_match):
+            continue
+        for act in pb.get("actions", []):
+            if _normalize_text(act) == norm_text:
+                return (act, pb.get("authority_role", "ceo"))
 
     return None
 
@@ -183,19 +206,31 @@ def run_advisor(
             for row in rows:
                 if isinstance(row, dict):
                     for k, v in row.items():
-                        if isinstance(v, (int, float)) and not isinstance(v, bool):
-                            kpi_values[k] = float(v)
+                        if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
+                            val = float(v)
+                            kpi_values[k] = val
+                            mapped_key = _SQL_COLUMN_KPI_ALIASES.get(k)
+                            if mapped_key:
+                                kpi_values.setdefault(mapped_key, val)
 
+    related_kpi_keys: list[str] = []
     if trend_state:
         trend_kpi = trend_state.get("kpi_key")
         series = trend_state.get("series", [])
-        if series and isinstance(series, list):
+        if trend_kpi and series and isinstance(series, list):
             last_pt = series[-1]
             if isinstance(last_pt, dict) and "value" in last_pt:
                 try:
                     kpi_values[trend_kpi] = float(last_pt["value"])
                 except (ValueError, TypeError):
                     pass
+        for rk in trend_state.get("related_kpis", []) or []:
+            if isinstance(rk, dict):
+                rk_key = rk.get("kpi_key")
+                rk_val = rk.get("value")
+                if rk_key and isinstance(rk_val, (int, float, Decimal)) and not isinstance(rk_val, bool):
+                    kpi_values.setdefault(rk_key, float(rk_val))
+                    related_kpi_keys.append(rk_key)
 
     # If kpi_keys are specified and have single numeric value in sql_state
     if sql_state and kpi_keys:
@@ -204,13 +239,13 @@ def run_advisor(
             rows = sql_state["rows"]
             if rows and isinstance(rows[0], dict) and len(rows[0]) == 1:
                 val = next(iter(rows[0].values()))
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
                     kpi_values[primary] = float(val)
 
-    # Step 2: Evaluate business rules for specified KPI keys
+    # Step 2: Evaluate business rules for specified KPI keys and related topic KPIs
     rules_cfg = load_business_rules()
 
-    for kpi_key in kpi_keys:
+    for kpi_key in list(dict.fromkeys([*kpi_keys, *related_kpi_keys])):
         val = kpi_values.get(kpi_key)
         if val is None:
             continue

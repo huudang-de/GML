@@ -351,8 +351,8 @@ def test_gemini_clients_pass_fast_fail_timeout_and_fallback(monkeypatch):
     repaired = sql_client.repair_sql(ctx, "SELECT * FROM silver.tbl;", "invalid schema")
     assert "ai_views." in repaired
 
-    # 1 text + 2 sql generate (gemini-2.5-flash + gemini-2.0-flash fallback) + 2 sql repair
-    assert len(captured_kwargs) == 5
+    # 1 text + 1 sql generate + 1 sql repair (default llm_fallback_models=[])
+    assert len(captured_kwargs) == 3
     for kw in captured_kwargs:
         assert kw.get("timeout") == 12.0
         assert kw.get("max_retries") == 1

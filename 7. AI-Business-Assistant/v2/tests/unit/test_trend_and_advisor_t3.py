@@ -358,3 +358,45 @@ def test_synthesizer_m08_allows_related_kpi_values():
     assert "UNGROUNDED_NUMBER" not in warnings
     assert "91,82%" in answer.summary
 
+
+def test_advisor_handles_decimal_sql_rows_related_kpis_and_sop_resolution():
+    from decimal import Decimal
+    from app.agents.advisor import resolve_approved_action, run_advisor
+
+    # 1. Decimal value in sql_state without trend_state triggers threshold advice
+    advices_dec, _ = run_advisor(
+        kpi_keys=["ty_le_su_dung_han_muc"],
+        sql_state={"rows": [{"ty_le_su_dung_han_muc": Decimal("0.92")}]},
+    )
+    assert any(a.kpi_key == "ty_le_su_dung_han_muc" and a.level == "nghiem_trong" for a in advices_dec)
+
+    # 2. Querying du_no_ngan_han with breaching related_kpis surfaces ty_le_su_dung_han_muc advice
+    advices_rel, _ = run_advisor(
+        kpi_keys=["du_no_ngan_han"],
+        sql_state={"rows": [{"du_no_ngan_han": Decimal("236000000000")}]},
+        trend_state={
+            "kpi_key": "du_no_ngan_han",
+            "series": [{"period": "2026-07", "value": 236000000000.0}],
+            "related_kpis": [
+                {
+                    "kpi_key": "ty_le_su_dung_han_muc",
+                    "ten": "Tỷ lệ sử dụng hạn mức",
+                    "value": 0.9182,
+                    "unit": "%",
+                    "level": "nghiem_trong",
+                }
+            ],
+        },
+    )
+    assert any(a.kpi_key == "ty_le_su_dung_han_muc" and a.level == "nghiem_trong" for a in advices_rel)
+
+    # 3. resolve_approved_action resolves SOP-01..04 playbook actions by SOP label and kpi_key
+    sop_act = "Kích hoạt chính sách chiết khấu thanh toán sớm 1.0 - 1.5% đối với các đại lý nợ lớn trong hạn để khuyến khích nộp tiền mặt ngay."
+    resolved_sop = resolve_approved_action("SOP-01: Cash Crunch SOP", "nghiem_trong", sop_act)
+    assert resolved_sop is not None
+    assert resolved_sop == (sop_act, "ceo")
+
+    resolved_kpi = resolve_approved_action("dong_tien_rong", "nghiem_trong", sop_act)
+    assert resolved_kpi is not None
+    assert resolved_kpi == (sop_act, "ceo")
+
