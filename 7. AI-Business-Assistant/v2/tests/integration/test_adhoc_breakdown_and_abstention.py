@@ -265,7 +265,7 @@ def test_post_actions_accepts_cross_kpi_related_advice_and_sop_playbook():
     from app.api.main import create_app
     from app.core.config import get_settings
     from app.services import iam_service
-    from db.apply_db import get_app_engine, get_iam_engine
+    from db.apply_db import get_admin_engine, get_app_engine, get_iam_engine
 
     cfg = get_settings()
     app = create_app(settings=cfg)
@@ -371,7 +371,8 @@ def test_post_actions_accepts_cross_kpi_related_advice_and_sop_playbook():
             conn.execute(sa.text("DELETE FROM app.action_item WHERE source_ref = :rid"), {"rid": req_id})
             conn.execute(sa.text("DELETE FROM app.chat_turn WHERE request_id = :rid"), {"rid": req_id})
         iam_service.revoke_session(iam_engine, raw_token)
-        with iam_engine.begin() as conn:
+        admin_eng = get_admin_engine("real")
+        with admin_eng.begin() as conn:
             conn.execute(sa.text("DELETE FROM iam.user_session WHERE user_id = :uid"), {"uid": ceo_uid})
             conn.execute(sa.text("DELETE FROM iam.auth_event WHERE user_id = :uid"), {"uid": ceo_uid})
             conn.execute(sa.text("DELETE FROM iam.app_user WHERE user_id = :uid"), {"uid": ceo_uid})
