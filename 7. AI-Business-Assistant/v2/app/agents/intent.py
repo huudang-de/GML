@@ -14,17 +14,67 @@ from typing import Any
 
 from app.agents.llm_text import DeterministicTemplateTextClient, TextLLMClient
 from app.core.security import get_allowed_views
-from app.orchestration.state import Intent
+from app.orchestration.state import Intent, ResponseMode
 
 logger = logging.getLogger(__name__)
 
 VALID_INTENTS: set[Intent] = {"sql_only", "rag_only", "both", "alert", "blocked"}
 
+_ALERT_KEYWORDS: tuple[str, ...] = (
+    "canh bao gi",
+    "danh sach canh bao",
+    "canh bao dang mo",
+    "alert nao",
+    "co canh bao nao",
+    "xem canh bao",
+    "tom tat canh bao",
+    "co canh bao nghiem trong",
+    "canh bao nghiem trong nao",
+    "dang bi canh bao",
+)
+
+_ALERT_REGEXES: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(chi so|kpi|hang muc|khoan muc)\s+nao.*(canh bao|nghiem trong|vuot nguong|vi pham nguong|bao dong|rui ro)"
+    ),
+    re.compile(r"(nhung|cac)\s+(chi so|kpi).*?(canh bao|nghiem trong|vuot nguong)"),
+)
+
+_RANKING_BREAKDOWN_KEYWORDS: tuple[str, ...] = (
+    "theo tung",
+    "theo khach hang",
+    "theo nha cung cap",
+    "theo ngan hang",
+)
+
+_DEEP_DIVE_KEYWORDS: tuple[str, ...] = (
+    "phan tich",
+    "xu huong",
+    "dien bien",
+    "bien dong",
+    "qua cac thang",
+    "gan day",
+    "am hay duong",
+    "an toan hay canh bao",
+    "du dap ung",
+    "tai sao",
+    "vi sao",
+    "nguyen nhan",
+    "de xuat",
+    "xu ly",
+    "khuyen nghi",
+    "danh gia",
+)
+
 
 def remove_accents(input_str: str) -> str:
-    """Normalize and strip accents for robust matching."""
+    """Normalize and strip accents (including Vietnamese đ/Đ) for robust matching."""
     nfkd = unicodedata.normalize("NFKD", input_str)
-    return "".join([c for c in nfkd if not unicodedata.combining(c)])
+    return (
+        "".join([c for c in nfkd if not unicodedata.combining(c)])
+        .replace("đ", "d")
+        .replace("Đ", "D")
+    )
 
 
 def classify_intent_heuristic(query: str, role: str | None = None) -> Intent:
@@ -65,17 +115,22 @@ def classify_intent_heuristic(query: str, role: str | None = None) -> Intent:
             if any(ft in q for ft in financial_terms) or any(ft in q_unaccent for ft in financial_terms):
                 return "blocked"
 
-    # 2. Alert intent check (Active threshold & anomaly alerts)
-    alert_keywords = [
-        "cảnh báo gì", "canh bao gi", "danh sách cảnh báo", "danh sach canh bao",
-        "cảnh báo đang mở", "canh bao dang mo", "alert nào", "alert nao",
-        "có cảnh báo nào", "co canh bao nao", "xem cảnh báo", "xem canh bao",
-    ]
+    # 2. Alert intent check (Active threshold & anomaly triage alerts)
     is_asking_threshold_rule = any(
-        kw in q or kw in q_unaccent
-        for kw in ["ngưỡng cảnh báo là bao nhiêu", "nguong canh bao la bao nhieu", "công thức cảnh báo", "quy định cảnh báo"]
+        kw in q_unaccent
+        for kw in ["nguong canh bao la bao nhieu", "cong thuc canh bao", "quy dinh canh bao"]
+    ) or (
+        "nguong canh bao" in q_unaccent
+        and ("la bao nhieu" in q_unaccent or "nhu the nao" in q_unaccent)
     )
-    if any(kw in q for kw in alert_keywords) and not is_asking_threshold_rule:
+    is_specific_kpi_eval = any(
+        kw in q_unaccent
+        for kw in ["kich hoat canh bao", "giai thich canh bao", "an toan hay canh bao"]
+    )
+    matches_alert = any(kw in q_unaccent for kw in _ALERT_KEYWORDS) or any(
+        rx.search(q_unaccent) for rx in _ALERT_REGEXES
+    )
+    if matches_alert and not is_asking_threshold_rule and not is_specific_kpi_eval:
         return "alert"
 
     # 3. Check for quantitative clause
@@ -129,6 +184,30 @@ def classify_intent_heuristic(query: str, role: str | None = None) -> Intent:
 
     # 6. Default to sql_only
     return "sql_only"
+
+
+def classify_response_mode(query: str, intent: Intent) -> ResponseMode:
+    """Classify the adaptive ResponseMode from query semantics and classified intent."""
+    if intent == "alert":
+        return "alert_triage"
+    if intent == "blocked":
+        return "abstention"
+    if intent in ("both", "rag_only"):
+        return "kpi_deep_dive"
+
+    q_unaccent = remove_accents(query.lower().strip())
+
+    if (
+        re.search(r"\btop\s*\d+", q_unaccent)
+        or re.search(r"\btheo\s+(ma|kho)\b", q_unaccent)
+        or any(kw in q_unaccent for kw in _RANKING_BREAKDOWN_KEYWORDS)
+    ):
+        return "ranking_table"
+
+    if any(kw in q_unaccent for kw in _DEEP_DIVE_KEYWORDS):
+        return "kpi_deep_dive"
+
+    return "scalar_fact"
 
 
 def classify_intent(

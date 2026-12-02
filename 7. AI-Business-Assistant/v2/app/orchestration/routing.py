@@ -30,9 +30,21 @@ def route_after_intent(state: ChatState) -> list[str]:
 def route_after_join(state: ChatState) -> list[str]:
     """Route after joining parallel branches (sql, rag, alert).
 
-    If kpi_keys are present, triggers parallel explanation and trend analysis.
-    Otherwise skips directly to confidence gate.
+    Short-circuits directly to confidence_gate for alert triage, ranking/table
+    breakdowns (explicit response_mode or multi-row SQL result), and abstention.
+    Otherwise, if kpi_keys are present, triggers parallel explanation and trend analysis.
     """
+    if state.get("intent") == "alert":
+        return ["confidence_gate"]
+
+    if state.get("response_mode") in ("alert_triage", "ranking_table", "abstention"):
+        return ["confidence_gate"]
+
+    sql_state = state.get("sql") or {}
+    rows = sql_state.get("rows") or []
+    if len(rows) > 1:
+        return ["confidence_gate"]
+
     if state.get("kpi_keys"):
         return ["explain", "trend"]
     return ["confidence_gate"]

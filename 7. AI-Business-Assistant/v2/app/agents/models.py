@@ -9,6 +9,8 @@ from datetime import date
 from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
+from app.orchestration.state import ResponseMode
+
 
 class Source(BaseModel):
     """Citation source representing a retrieved document chunk."""
@@ -115,6 +117,8 @@ class Answer(BaseModel):
     confidence: float
     warnings: list[str] = Field(default_factory=list)
     request_id: str
+    response_mode: ResponseMode = "kpi_deep_dive"
+    suggested_questions: list[str] = Field(default_factory=list)
 
 
 class GroundingVerdict(BaseModel):

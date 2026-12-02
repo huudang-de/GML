@@ -9,7 +9,7 @@ from langgraph.graph.state import CompiledStateGraph
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
-from app.agents.intent import classify_intent_heuristic
+from app.agents.intent import classify_intent_heuristic, classify_response_mode
 from app.orchestration.routing import (
     route_after_confidence,
     route_after_intent,
@@ -28,12 +28,18 @@ def _default_resolve_context(state: ChatState) -> dict[str, Any]:
 
 
 def _default_classify_intent(state: ChatState) -> dict[str, Any]:
-    if state.get("intent"):
-        return {"intent": state["intent"]}
     query = state.get("standalone_query") or state.get("query") or ""
+    if state.get("intent"):
+        intent = state["intent"]
+        response_mode = state.get("response_mode") or classify_response_mode(query, intent)
+        return {"intent": intent, "response_mode": response_mode}
     user = state.get("user") or {}
     role = user.get("role", "ceo")
-    return {"intent": classify_intent_heuristic(query, role=role)}
+    intent = classify_intent_heuristic(query, role=role)
+    return {
+        "intent": intent,
+        "response_mode": classify_response_mode(query, intent),
+    }
 
 
 def _default_sql_lookup(state: ChatState) -> dict[str, Any]:
@@ -188,23 +194,28 @@ def create_classify_intent_node(
     intent_llm_client: Any = None,
 ) -> Callable[[ChatState], dict[str, Any]]:
     """Create a LangGraph node that classifies intent using LLM or heuristic fallback."""
-    from app.agents.intent import classify_intent
+    from app.agents.intent import classify_intent, classify_response_mode
 
     def classify_intent_node(state: ChatState) -> dict[str, Any]:
+        query = state.get("standalone_query") or state.get("query") or ""
         if state.get("intent"):
+            intent = state["intent"]
+            response_mode = state.get("response_mode") or classify_response_mode(query, intent)
             return {
-                "intent": state["intent"],
-                "trace": [{"node": "classify_intent", "intent": state["intent"]}],
+                "intent": intent,
+                "response_mode": response_mode,
+                "trace": [{"node": "classify_intent", "intent": intent, "response_mode": response_mode}],
             }
 
-        query = state.get("standalone_query") or state.get("query") or ""
         user = state.get("user") or {}
         role = user.get("role", "ceo")
 
         intent, errors = classify_intent(query=query, role=role, llm_client=intent_llm_client)
+        response_mode = classify_response_mode(query, intent)
         update: dict[str, Any] = {
             "intent": intent,
-            "trace": [{"node": "classify_intent", "intent": intent}],
+            "response_mode": response_mode,
+            "trace": [{"node": "classify_intent", "intent": intent, "response_mode": response_mode}],
         }
         if errors:
             update["errors"] = errors

@@ -4,6 +4,13 @@ import operator
 from typing import Annotated, Literal, TypedDict
 
 Intent = Literal["sql_only", "rag_only", "both", "alert", "blocked"]
+ResponseMode = Literal[
+    "alert_triage",
+    "scalar_fact",
+    "ranking_table",
+    "kpi_deep_dive",
+    "abstention",
+]
 
 
 class ChatState(TypedDict, total=False):
@@ -13,6 +20,7 @@ class ChatState(TypedDict, total=False):
     query: str  # câu hỏi gốc
     standalone_query: str  # câu hỏi độc lập sau follow-up
     intent: Intent
+    response_mode: ResponseMode
     data_profile: str  # "real" | "synth"
     sql: dict  # {"sql", "columns", "rows", "row_count", "status", "confidence"}
     rag: dict  # {"chunks", "sources", "grounding_ok"}

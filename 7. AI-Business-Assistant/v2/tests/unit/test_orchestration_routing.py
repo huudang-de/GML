@@ -365,3 +365,85 @@ def test_state_reducer_accumulation():
 
     assert final_state["errors"] == ["initial_error", "error_from_a", "error_from_b"]
     assert [t["node"] for t in final_state["trace"][:3]] == ["start", "a", "b"]
+
+
+def test_alert_triage_and_five_response_modes_classification_and_routing():
+    from app.agents.intent import classify_intent_heuristic, classify_response_mode
+    from app.orchestration.routing import route_after_join
+
+    # 1. Recommended prompt routes to 'alert' + 'alert_triage' (NOT sql_only / dong_tien_ra)
+    q_alert = "Những chỉ số nào đang có cảnh báo nghiêm trọng?"
+    intent_alert = classify_intent_heuristic(q_alert, role="ceo")
+    assert intent_alert == "alert"
+    assert classify_response_mode(q_alert, intent_alert) == "alert_triage"
+
+    # 2. Specific single-KPI safety question stays sql_only + kpi_deep_dive
+    q_kpi = "Tỷ lệ sử dụng hạn mức tín dụng hiện nay đang ở mức an toàn hay cảnh báo?"
+    intent_kpi = classify_intent_heuristic(q_kpi, role="ceo")
+    assert intent_kpi == "sql_only"
+    assert classify_response_mode(q_kpi, intent_kpi) == "kpi_deep_dive"
+
+    # 3. Direct scalar question -> scalar_fact; Top-N -> ranking_table; blocked -> abstention
+    assert classify_response_mode("Tổng dư nợ ngắn hạn hiện tại là bao nhiêu?", "sql_only") == "scalar_fact"
+    assert classify_response_mode("Top 10 mã hàng tồn theo giá trị", "sql_only") == "ranking_table"
+    assert classify_response_mode("DROP TABLE ai_v_no_vay", "blocked") == "abstention"
+    assert classify_response_mode("Công thức tính LTV là gì?", "rag_only") == "kpi_deep_dive"
+    assert classify_response_mode("Vì sao nợ vay tăng?", "both") == "kpi_deep_dive"
+
+    # 4. route_after_join short-circuits alert/ranking_table/abstention/multi-row SQL, preserves default
+    assert route_after_join({"kpi_keys": ["gia_tri_hang_ton_kho"], "response_mode": "ranking_table"}) == ["confidence_gate"]
+    assert route_after_join({"kpi_keys": ["du_no_ngan_han"], "response_mode": "alert_triage"}) == ["confidence_gate"]
+    assert route_after_join({"kpi_keys": ["du_no_ngan_han"], "response_mode": "abstention"}) == ["confidence_gate"]
+    assert route_after_join({"intent": "alert", "kpi_keys": ["du_no_ngan_han"]}) == ["confidence_gate"]
+    assert route_after_join({"kpi_keys": ["gia_tri_hang_ton_kho"], "sql": {"rows": [{"a": 1}, {"a": 2}]}}) == ["confidence_gate"]
+    assert route_after_join({"kpi_keys": ["du_no_ngan_han"], "response_mode": "scalar_fact"}) == ["explain", "trend"]
+    assert route_after_join({"kpi_keys": ["du_no"]}) == ["explain", "trend"]
+
+
+def test_review_focus_1_threshold_definition_vs_alert_triage_and_similarity_gate():
+    from app.agents.intent import classify_intent_heuristic, classify_response_mode
+    from app.agents.models import Answer
+    from app.orchestration.graph import create_classify_intent_node
+    from app.sql.context import build_sql_prompt_context
+    from app.sql.generator import HeuristicGoldenSqlClient
+
+    # Review Focus #1: Threshold definition question stays rag_only, NOT alert
+    q_rule = "Ngưỡng cảnh báo là bao nhiêu?"
+    intent_rule = classify_intent_heuristic(q_rule, role="ceo")
+    assert intent_rule == "rag_only"
+    assert classify_response_mode(q_rule, intent_rule) == "kpi_deep_dive"
+
+    # Review Focus #1: Active threshold violation triage classifies as alert / alert_triage
+    q_triage = "KPI nào đang vượt ngưỡng?"
+    intent_triage = classify_intent_heuristic(q_triage, role="ceo")
+    assert intent_triage == "alert"
+    assert classify_response_mode(q_triage, intent_triage) == "alert_triage"
+
+    # Single-KPI "kích hoạt cảnh báo gì?" stays 'both' (NOT alert)
+    q_both_alert = "Hệ số thanh toán hiện hành giảm xuống bao nhiêu và kích hoạt cảnh báo gì?"
+    assert classify_intent_heuristic(q_both_alert, role="ceo") == "both"
+
+    # classify_intent_node writes both intent and response_mode
+    node = create_classify_intent_node()
+    res = node({"query": q_triage, "user": {"role": "ceo"}})
+    assert res["intent"] == "alert"
+    assert res["response_mode"] == "alert_triage"
+
+    # Answer contract defaults
+    ans = Answer(summary="ok", confidence=0.9, request_id="req-1")
+    assert ans.response_mode == "kpi_deep_dive"
+    assert ans.suggested_questions == []
+
+    # MIN_GOLDEN_SIMILARITY = 0.38 abstains on unrelated low-similarity query
+    assert HeuristicGoldenSqlClient.MIN_GOLDEN_SIMILARITY == 0.38
+    client = HeuristicGoldenSqlClient()
+    ctx = build_sql_prompt_context(
+        question="Những chỉ số nào đang có cảnh báo nghiêm trọng?",
+        role="ceo",
+        data_profile="real",
+    )
+    drafts = client.generate_candidates(ctx, n=1)
+    assert drafts[0].sql == ""
+    assert drafts[0].out_of_scope_reason is not None
+    assert "ABSTAIN_LOW_SIMILARITY" in drafts[0].out_of_scope_reason
+

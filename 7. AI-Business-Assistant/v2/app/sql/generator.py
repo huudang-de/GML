@@ -23,6 +23,8 @@ from app.sql.models import SqlDraft
 
 logger = logging.getLogger(__name__)
 
+MIN_GOLDEN_SIMILARITY = 0.38
+
 
 class SqlLLMClient(Protocol):
     """Protocol defining the interface for SQL generation and self-repair LLM clients."""
@@ -70,6 +72,8 @@ class HeuristicGoldenSqlClient:
     Leverages Golden Query Bank matching, C1 caveats detection, Semantic Breakdown Compiler,
     Abstention Gate, and schema rules.
     """
+
+    MIN_GOLDEN_SIMILARITY: float = MIN_GOLDEN_SIMILARITY
 
     @staticmethod
     def _extract_limit_n(question: str, default: int = 10) -> int:
@@ -487,6 +491,20 @@ class HeuristicGoldenSqlClient:
         # 3. Match against Golden Query Bank
         if ctx.golden_matches:
             top_match = ctx.golden_matches[0]
+            if top_match.similarity < self.MIN_GOLDEN_SIMILARITY:
+                return [
+                    SqlDraft(
+                        sql="",
+                        explanation_short=(
+                            "Không tìm thấy chỉ số hoặc mẫu truy vấn phù hợp với câu hỏi trong hệ thống."
+                        ),
+                        out_of_scope_reason=(
+                            f"ABSTAIN_LOW_SIMILARITY ({top_match.similarity:.2f} < "
+                            f"{self.MIN_GOLDEN_SIMILARITY}): {ctx.question}"
+                        ),
+                        kpi_keys=[],
+                    )
+                ]
             base_sql = top_match.query.sql_text.strip()
             kpi_key = top_match.query.kpi_key
             kpi_keys = [kpi_key] if kpi_key else []
