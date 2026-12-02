@@ -42,3 +42,7 @@
 ### `06-v2-multi-kpi-trend-and-advisor/` — Kết hợp Đa KPI Cùng Chủ đề, `TrendAnalyst`, `DecisionAdvisor` & 5 Bài luận Mẫu Tham chiếu (2026-11-26)
 - [2026-11-26-v2-multi-kpi-trend-and-advisor-design.md](./plans/06-v2-multi-kpi-trend-and-advisor/2026-11-26-v2-multi-kpi-trend-and-advisor-design.md)
 - [2026-11-26-v2-multi-kpi-trend-and-advisor-plan.md](./plans/06-v2-multi-kpi-trend-and-advisor/2026-11-26-v2-multi-kpi-trend-and-advisor-plan.md)
+
+### `07-v2-adaptive-5-mode-response/` — 5 Chế độ Phản hồi Thích ứng (`ResponseMode`) & Live Alert Triage (2026-12-02)
+- [2026-12-02-v2-adaptive-5-mode-response-design.md](./plans/07-v2-adaptive-5-mode-response/2026-12-02-v2-adaptive-5-mode-response-design.md)
+- [2026-12-02-v2-adaptive-5-mode-response-plan.md](./plans/07-v2-adaptive-5-mode-response/2026-12-02-v2-adaptive-5-mode-response-plan.md)
