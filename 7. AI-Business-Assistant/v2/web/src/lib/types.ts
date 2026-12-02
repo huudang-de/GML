@@ -147,6 +147,13 @@ export interface AlertAckResponse {
 // Chat (/v1/chat)
 // ============================================================================
 
+export type ResponseMode =
+  | "alert_triage"
+  | "scalar_fact"
+  | "ranking_table"
+  | "kpi_deep_dive"
+  | "abstention";
+
 export interface ChatRequest {
   query: string;
   session_id?: string | null;

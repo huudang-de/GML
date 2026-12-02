@@ -8,13 +8,13 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Info,
   Loader2,
   Pin,
   Plus,
   RotateCcw,
   Send,
   Sparkles,
-  Target,
   ThumbsDown,
   ThumbsUp,
   User,
@@ -43,10 +43,16 @@ import {
 } from "@/components/ui/table";
 import { useAuth } from "@/context/AuthContext";
 import { apiClient, ApiClientError } from "@/lib/api";
-import type { ActionLevel, KpiValueResponse, RelatedKpiLevel } from "@/lib/types";
-import { cn, formatPct, formatViDateTime } from "@/lib/utils";
+import type {
+  ActionLevel,
+  KpiValueResponse,
+  RelatedKpiLevel,
+  ResponseMode,
+} from "@/lib/types";
+import { cn, formatPct, formatViDateTime, ROLE_LABELS_VI } from "@/lib/utils";
 import { formatKpiValue } from "@/pages/businessHelpers";
 import {
+  buildCsvContent,
   buildQuickAskChips,
   formatRelatedKpiValue,
   parseChatAnswer,
@@ -56,6 +62,7 @@ import {
 } from "@/pages/chatAndAdminHelpers";
 
 export {
+  buildCsvContent,
   buildQuickAskChips,
   formatRelatedKpiValue,
   parseChatAnswer,
@@ -139,6 +146,17 @@ const RELATED_KPI_LEVEL_META: Record<
   binh_thuong: { label: "Bình thường", variant: "success" },
 };
 
+const RESPONSE_MODE_META: Record<
+  ResponseMode,
+  { label: string; variant: "destructive" | "warning" | "secondary" | "outline" }
+> = {
+  alert_triage: { label: "Cảnh báo & Triage", variant: "destructive" },
+  scalar_fact: { label: "Số liệu nhanh", variant: "outline" },
+  ranking_table: { label: "Bảng xếp hạng", variant: "outline" },
+  kpi_deep_dive: { label: "Phân tích sâu", variant: "outline" },
+  abstention: { label: "Phạm vi hỗ trợ", variant: "secondary" },
+};
+
 function formatTableCellValue(val: unknown): string {
   if (val === null || val === undefined) return "—";
   if (typeof val === "number") {
@@ -149,6 +167,417 @@ function formatTableCellValue(val: unknown): string {
   if (typeof val === "boolean") return val ? "Có" : "Không";
   if (typeof val === "object") return JSON.stringify(val);
   return String(val);
+}
+
+function downloadCsvRows(rows: Array<Record<string, unknown>>, turnId: string) {
+  const csv = buildCsvContent(rows);
+  if (!csv) return;
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `bao-cao-${turnId}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function renderFiguresGrid(figures: ParsedChatAnswer["figures"]) {
+  if (figures.length === 0) return null;
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {figures.map((fig, idx) => (
+        <div
+          key={`${fig.key ?? fig.name}-${idx}`}
+          className="rounded-md border border-border bg-slate-50/70 p-3"
+        >
+          <div className="text-xs font-medium text-muted-foreground">{fig.name}</div>
+          <div className="mt-1 font-mono text-lg font-bold tabular-nums text-foreground">
+            {formatKpiValue(fig.value, fig.unit)}
+          </div>
+          {fig.asOf && (
+            <div className="mt-0.5 text-[11px] text-muted-foreground">
+              Chốt: {formatViDateTime(fig.asOf)}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function renderDataTable(
+  tableRows: Array<Record<string, unknown>>,
+  tableColumns: string[],
+  maxRows: number
+) {
+  if (tableRows.length === 0 || tableColumns.length === 0) return null;
+  return (
+    <div className="overflow-x-auto rounded-md border border-border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            {tableColumns.map((col) => (
+              <TableHead key={col}>{col}</TableHead>
+            ))}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {tableRows.slice(0, maxRows).map((row, rIdx) => (
+            <TableRow key={rIdx}>
+              {tableColumns.map((col) => (
+                <TableCell
+                  key={col}
+                  className={cn(
+                    typeof row[col] === "number" && "font-mono tabular-nums"
+                  )}
+                >
+                  {formatTableCellValue(row[col])}
+                </TableCell>
+              ))}
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
+function renderTrendAndRelatedBlock(
+  parsed: ParsedChatAnswer,
+  isSending: boolean,
+  sendQuery: (q: string) => Promise<void>
+) {
+  const hasAny =
+    parsed.series.length > 0 ||
+    parsed.relatedKpis.length > 0 ||
+    parsed.anomalies.length > 0;
+  if (!hasAny) return null;
+
+  return (
+    <div className="space-y-3">
+      {parsed.series.length > 0 && (
+        <div className="space-y-2 rounded-md border border-border bg-slate-50/40 p-3">
+          <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Xu hướng chuỗi thời gian
+          </div>
+          {parsed.trendSummary && (
+            <p className="text-xs text-muted-foreground">{parsed.trendSummary}</p>
+          )}
+          <KpiChart
+            data={parsed.series}
+            variant="line"
+            height={240}
+            unit={parsed.chartUnit}
+          />
+        </div>
+      )}
+
+      {parsed.relatedKpis.length > 0 && (
+        <div className="space-y-2 rounded-md border border-border bg-slate-50/60 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Tương quan KPI cùng chủ đề
+            </span>
+            <span className="text-[11px] text-muted-foreground">
+              Nhấn vào thẻ để hỏi sâu hơn
+            </span>
+          </div>
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {parsed.relatedKpis.map((item) => {
+              const levelMeta = RELATED_KPI_LEVEL_META[item.level];
+              return (
+                <button
+                  key={item.kpiKey}
+                  type="button"
+                  disabled={isSending}
+                  onClick={() =>
+                    void sendQuery(
+                      `Phân tích chi tiết chỉ số ${item.name} (${item.kpiKey}), xu hướng gần đây và các cảnh báo liên quan.`
+                    )
+                  }
+                  className="flex flex-col justify-between gap-1.5 rounded-md border border-border bg-card p-2.5 text-left transition-colors hover:border-primary/40 hover:bg-primary/5 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="line-clamp-2 text-xs font-medium text-muted-foreground">
+                      {item.name}
+                    </span>
+                    <Badge
+                      variant={levelMeta.variant}
+                      className="shrink-0 px-1.5 py-0 text-[10px]"
+                    >
+                      {levelMeta.label}
+                    </Badge>
+                  </div>
+                  <div className="font-mono text-base font-bold tabular-nums text-foreground">
+                    {formatRelatedKpiValue(item.value, item.unit)}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {parsed.anomalies.length > 0 && (
+        <div className="space-y-2">
+          {parsed.anomalies.map((anom, idx) => (
+            <div
+              key={idx}
+              className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span>
+                <strong>
+                  {anom.period ? `[${anom.period}] ` : ""}
+                  Bất thường
+                  {anom.severity ? ` (${anom.severity.toUpperCase()})` : ""}:
+                </strong>{" "}
+                {anom.reason}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function renderAdviceBlock(
+  parsed: ParsedChatAnswer,
+  heading = "Gợi ý hành động điều hành"
+) {
+  if (parsed.adviceGroups.length === 0 && parsed.disclaimers.length === 0) {
+    return null;
+  }
+  return (
+    <div className="space-y-2">
+      {parsed.adviceGroups.length > 0 && (
+        <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
+          <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            {heading}
+          </div>
+          <div className="space-y-2">
+            {parsed.adviceGroups.map((group, gIdx) => {
+              const sevMeta =
+                group.level === "nghiem_trong"
+                  ? { label: "🔴 Nghiêm trọng", variant: "destructive" as const }
+                  : { label: "🟡 Cảnh báo", variant: "warning" as const };
+              return (
+                <div key={`${group.kpiKey ?? "advice"}-${gIdx}`} className="space-y-1">
+                  {group.kpiKey && (
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-semibold text-foreground">
+                        {group.kpiKey}
+                      </span>
+                      <Badge variant={sevMeta.variant} className="px-1.5 py-0 text-[10px]">
+                        {sevMeta.label}
+                      </Badge>
+                    </div>
+                  )}
+                  <ul className="list-disc space-y-1 pl-5 text-sm text-foreground">
+                    {group.actions.map((act, aIdx) => (
+                      <li key={`${gIdx}-${aIdx}`}>{act}</li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {parsed.disclaimers.map((disc, idx) => (
+        <div
+          key={`disc-${idx}`}
+          className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-muted-foreground"
+        >
+          {disc}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function renderDrawers(parsed: ParsedChatAnswer) {
+  if (!parsed.explanation && !parsed.sql && parsed.citations.length === 0) {
+    return null;
+  }
+  return (
+    <div className="space-y-2">
+      {parsed.explanation && (
+        <CollapsibleDrawer
+          title="Công thức & Ý nghĩa nghiệp vụ"
+          icon={<BookOpen className="h-3.5 w-3.5" />}
+        >
+          <div className="space-y-1.5 text-xs text-foreground">
+            {parsed.explanation.ten && (
+              <div>
+                <span className="font-semibold">Chỉ số: </span>
+                {parsed.explanation.ten}
+              </div>
+            )}
+            {parsed.explanation.cong_thuc && (
+              <div>
+                <span className="font-semibold">Công thức: </span>
+                <code className="rounded bg-muted px-1.5 py-0.5 font-mono">
+                  {parsed.explanation.cong_thuc}
+                </code>
+              </div>
+            )}
+            {parsed.explanation.y_nghia && (
+              <div>
+                <span className="font-semibold">Ý nghĩa: </span>
+                {parsed.explanation.y_nghia}
+              </div>
+            )}
+            {parsed.explanation.narrative && (
+              <div>
+                <span className="font-semibold">Diễn giải: </span>
+                {parsed.explanation.narrative}
+              </div>
+            )}
+          </div>
+        </CollapsibleDrawer>
+      )}
+
+      {parsed.sql && (
+        <CollapsibleDrawer
+          title="Xem truy vấn SQL"
+          icon={<Code2 className="h-3.5 w-3.5" />}
+        >
+          <pre className="overflow-x-auto rounded-md bg-slate-950 p-3 font-mono text-xs text-slate-100">
+            {parsed.sql}
+          </pre>
+        </CollapsibleDrawer>
+      )}
+
+      {parsed.citations.length > 0 && (
+        <CollapsibleDrawer
+          title={`Nguồn trích dẫn RAG (${parsed.citations.length})`}
+          icon={<BookOpen className="h-3.5 w-3.5" />}
+        >
+          <div className="space-y-2.5">
+            {parsed.citations.map((cit, idx) => (
+              <div
+                key={`${cit.citationId}-${idx}`}
+                className="rounded border border-border bg-card p-2.5 text-xs"
+              >
+                <div className="font-semibold text-foreground">
+                  [{cit.citationId}] {cit.source}
+                  {cit.headingPath && (
+                    <span className="font-normal text-muted-foreground">
+                      {" "}
+                      — {cit.headingPath}
+                    </span>
+                  )}
+                </div>
+                {cit.snippet && (
+                  <p className="mt-1 text-muted-foreground">{cit.snippet}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        </CollapsibleDrawer>
+      )}
+    </div>
+  );
+}
+
+function renderAlertTriageTable(
+  tableRows: Array<Record<string, unknown>>,
+  isSending: boolean,
+  sendQuery: (q: string) => Promise<void>
+) {
+  if (tableRows.length === 0) return null;
+  return (
+    <div className="overflow-x-auto rounded-md border border-border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Chỉ số</TableHead>
+            <TableHead>Giá trị hiện tại</TableHead>
+            <TableHead>Ngưỡng</TableHead>
+            <TableHead>Mức độ</TableHead>
+            <TableHead>Thẩm quyền</TableHead>
+            <TableHead className="text-right">Hành động</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {tableRows.map((row, idx) => {
+            const kpiKey = typeof row.kpi_key === "string" ? row.kpi_key : "";
+            const tenChiSo =
+              typeof row.ten_chi_so === "string" && row.ten_chi_so
+                ? row.ten_chi_so
+                : kpiKey || `Chỉ số ${idx + 1}`;
+            const donVi = typeof row.don_vi === "string" ? row.don_vi : "";
+            const rawNum =
+              typeof row.gia_tri === "number"
+                ? row.gia_tri
+                : typeof row.gia_tri === "string" && row.gia_tri.trim() !== ""
+                  ? Number(row.gia_tri)
+                  : NaN;
+            const giaTriText = Number.isFinite(rawNum)
+              ? formatRelatedKpiValue(rawNum, donVi)
+              : formatTableCellValue(row.gia_tri);
+            const nguongText = formatTableCellValue(row.nguong_vi_pham);
+            const rawSev = String(row.muc_do ?? "").trim().toLowerCase();
+            const isCritical = rawSev === "nghiem_trong" || rawSev === "critical";
+            const thamQuyenRaw =
+              typeof row.tham_quyen === "string" ? row.tham_quyen : "";
+            const thamQuyenLabel =
+              ROLE_LABELS_VI[thamQuyenRaw] ?? (thamQuyenRaw || "—");
+
+            return (
+              <TableRow key={`${kpiKey || tenChiSo}-${idx}`}>
+                <TableCell>
+                  <div className="font-medium text-foreground">{tenChiSo}</div>
+                  {kpiKey && (
+                    <div className="font-mono text-[11px] text-muted-foreground">
+                      {kpiKey}
+                    </div>
+                  )}
+                </TableCell>
+                <TableCell className="font-mono font-semibold tabular-nums">
+                  {giaTriText}
+                </TableCell>
+                <TableCell className="font-mono text-xs text-muted-foreground">
+                  {nguongText}
+                </TableCell>
+                <TableCell>
+                  <Badge
+                    variant={isCritical ? "destructive" : "warning"}
+                    className="whitespace-nowrap text-[11px]"
+                  >
+                    {isCritical ? "🔴 Nghiêm trọng" : "🟡 Cảnh báo"}
+                  </Badge>
+                </TableCell>
+                <TableCell className="text-xs text-muted-foreground">
+                  {thamQuyenLabel}
+                </TableCell>
+                <TableCell className="text-right">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isSending}
+                    onClick={() =>
+                      void sendQuery(
+                        `Phân tích xu hướng và đề xuất xử lý chỉ số ${tenChiSo}${kpiKey ? ` (${kpiKey})` : ""}`
+                      )
+                    }
+                    className="h-7 whitespace-nowrap px-2 text-xs"
+                  >
+                    🔍 Phân tích sâu
+                  </Button>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+    </div>
+  );
 }
 
 function CollapsibleDrawer({
@@ -206,6 +635,8 @@ export function ChatPage() {
   const [feedbackBusy, setFeedbackBusy] = useState<Record<string, boolean>>({});
   const [pinnedMap, setPinnedMap] = useState<Record<string, boolean>>({});
   const [pinBusy, setPinBusy] = useState<Record<string, boolean>>({});
+  const [scalarTrendOpen, setScalarTrendOpen] = useState<Record<string, boolean>>({});
+  const [scalarAdviceOpen, setScalarAdviceOpen] = useState<Record<string, boolean>>({});
 
   // Create Action Dialog state
   const [actionDialogOpen, setActionDialogOpen] = useState(false);
@@ -368,6 +799,8 @@ export function ChatPage() {
     setFeedbackMap({});
     setDownCommentOpen({});
     setDownComments({});
+    setScalarTrendOpen({});
+    setScalarAdviceOpen({});
     setActionFeedback(null);
     if (qParam || kpiParam || dashboardParam) {
       setSearchParams({});
@@ -580,11 +1013,33 @@ export function ChatPage() {
             }
 
             const parsed = turn.parsed;
+            const responseMode: ResponseMode = parsed?.responseMode ?? "kpi_deep_dive";
+            const modeMeta = RESPONSE_MODE_META[responseMode];
             const tableColumns =
               parsed && parsed.tableRows.length > 0
                 ? Object.keys(parsed.tableRows[0])
                 : [];
             const turnFb = feedbackMap[turn.id];
+            const isTrendExpanded = Boolean(scalarTrendOpen[turn.id]);
+            const isAdviceExpanded = Boolean(scalarAdviceOpen[turn.id]);
+            const breachingRelated = parsed
+              ? parsed.relatedKpis.filter(
+                  (k) => k.level === "nghiem_trong" || k.level === "canh_bao"
+                )
+              : [];
+            const hasScalarTrendOrRelated = Boolean(
+              parsed &&
+                (parsed.series.length > 0 ||
+                  parsed.relatedKpis.length > 0 ||
+                  parsed.anomalies.length > 0)
+            );
+            const hasScalarAdvice = Boolean(
+              parsed && (parsed.adviceGroups.length > 0 || parsed.disclaimers.length > 0)
+            );
+            const abstentionChips =
+              parsed && parsed.suggestedQuestions.length > 0
+                ? parsed.suggestedQuestions
+                : quickChips;
 
             return (
               <div key={turn.id} className="flex items-start gap-2.5">
@@ -597,13 +1052,17 @@ export function ChatPage() {
                     {/* Header Metadata */}
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2.5">
                       <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={modeMeta.variant} className="text-[11px]">
+                          {modeMeta.label}
+                        </Badge>
                         {parsed?.agentRoute && (
                           <Badge variant="secondary" className="font-mono text-[11px]">
                             {parsed.agentRoute}
                           </Badge>
                         )}
                         {parsed?.confidencePct !== null &&
-                          parsed?.confidencePct !== undefined && (
+                          parsed?.confidencePct !== undefined &&
+                          !(responseMode === "abstention" && parsed.confidencePct === 0) && (
                             <Badge
                               variant={
                                 parsed.confidencePct >= 80
@@ -625,259 +1084,179 @@ export function ChatPage() {
                       )}
                     </div>
 
-                    {/* Prose Summary */}
-                    {parsed?.summary && renderFormattedText(parsed.summary)}
+                    {/* 5-Mode Adaptive Body */}
+                    {parsed && responseMode === "alert_triage" && (
+                      <div className="space-y-4">
+                        {parsed.summary && renderFormattedText(parsed.summary)}
+                        {renderAlertTriageTable(parsed.tableRows, isSending, sendQuery)}
+                        {renderAdviceBlock(parsed, "Khuyến nghị xử lý ưu tiên")}
+                        {renderDrawers(parsed)}
+                      </div>
+                    )}
 
-                    {/* Figures Metric Grid */}
-                    {parsed && parsed.figures.length > 0 && (
-                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                        {parsed.figures.map((fig, idx) => (
-                          <div
-                            key={`${fig.key ?? fig.name}-${idx}`}
-                            className="rounded-md border border-border bg-slate-50/70 p-3"
-                          >
-                            <div className="text-xs font-medium text-muted-foreground">
-                              {fig.name}
-                            </div>
-                            <div className="mt-1 font-mono text-lg font-bold tabular-nums text-foreground">
-                              {formatKpiValue(fig.value, fig.unit)}
-                            </div>
-                            {fig.asOf && (
-                              <div className="mt-0.5 text-[11px] text-muted-foreground">
-                                Chốt: {formatViDateTime(fig.asOf)}
-                              </div>
+                    {parsed && responseMode === "scalar_fact" && (
+                      <div className="space-y-3">
+                        {parsed.summary && renderFormattedText(parsed.summary)}
+                        {parsed.figures.length > 0
+                          ? renderFiguresGrid(parsed.figures)
+                          : renderDataTable(parsed.tableRows, tableColumns, 5)}
+
+                        {(breachingRelated.length > 0 || parsed.adviceGroups.length > 0) && (
+                          <div className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                            <span>
+                              {breachingRelated.length > 0 ? (
+                                <>
+                                  <strong>Lưu ý nhanh:</strong> {breachingRelated[0].name} đang ở
+                                  mức{" "}
+                                  <strong>
+                                    {RELATED_KPI_LEVEL_META[breachingRelated[0].level].label}
+                                  </strong>{" "}
+                                  (
+                                  {formatRelatedKpiValue(
+                                    breachingRelated[0].value,
+                                    breachingRelated[0].unit
+                                  )}
+                                  )
+                                  {breachingRelated.length > 1
+                                    ? ` và ${breachingRelated.length - 1} chỉ số liên quan khác`
+                                    : ""}
+                                  .
+                                </>
+                              ) : (
+                                <>
+                                  <strong>Lưu ý nhanh:</strong> Có{" "}
+                                  {parsed.adviceGroups.reduce(
+                                    (sum, g) => sum + g.actions.length,
+                                    0
+                                  )}{" "}
+                                  khuyến nghị xử lý cần theo dõi.
+                                </>
+                              )}
+                            </span>
+                          </div>
+                        )}
+
+                        {(hasScalarTrendOrRelated || hasScalarAdvice) && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {hasScalarTrendOrRelated && (
+                              <Button
+                                type="button"
+                                variant={isTrendExpanded ? "default" : "outline"}
+                                size="sm"
+                                onClick={() =>
+                                  setScalarTrendOpen((prev) => ({
+                                    ...prev,
+                                    [turn.id]: !prev[turn.id],
+                                  }))
+                                }
+                                className="h-8 gap-1.5 text-xs"
+                              >
+                                {isTrendExpanded
+                                  ? "📉 Ẩn xu hướng & tương quan"
+                                  : "📈 Xem xu hướng & tương quan"}
+                              </Button>
+                            )}
+                            {hasScalarAdvice && (
+                              <Button
+                                type="button"
+                                variant={isAdviceExpanded ? "default" : "outline"}
+                                size="sm"
+                                onClick={() =>
+                                  setScalarAdviceOpen((prev) => ({
+                                    ...prev,
+                                    [turn.id]: !prev[turn.id],
+                                  }))
+                                }
+                                className="h-8 gap-1.5 text-xs"
+                              >
+                                {isAdviceExpanded
+                                  ? "🎯 Ẩn khuyến nghị xử lý"
+                                  : "🎯 Xem khuyến nghị xử lý"}
+                              </Button>
                             )}
                           </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Inline Data Table */}
-                    {parsed && parsed.tableRows.length > 0 && tableColumns.length > 0 && (
-                      <div className="overflow-hidden rounded-md border border-border">
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              {tableColumns.map((col) => (
-                                <TableHead key={col}>{col}</TableHead>
-                              ))}
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {parsed.tableRows.slice(0, 20).map((row, rIdx) => (
-                              <TableRow key={rIdx}>
-                                {tableColumns.map((col) => (
-                                  <TableCell
-                                    key={col}
-                                    className={cn(
-                                      typeof row[col] === "number" &&
-                                        "font-mono tabular-nums"
-                                    )}
-                                  >
-                                    {formatTableCellValue(row[col])}
-                                  </TableCell>
-                                ))}
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      </div>
-                    )}
-
-                    {/* Inline Trend Chart */}
-                    {parsed && parsed.series.length > 0 && (
-                      <div className="space-y-2 rounded-md border border-border bg-slate-50/40 p-3">
-                        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                          Xu hướng chuỗi thời gian
-                        </div>
-                        {parsed.trendSummary && (
-                          <p className="text-xs text-muted-foreground">
-                            {parsed.trendSummary}
-                          </p>
                         )}
-                        <KpiChart
-                          data={parsed.series}
-                          variant="line"
-                          height={240}
-                          unit={parsed.chartUnit}
-                        />
+
+                        {isTrendExpanded &&
+                          renderTrendAndRelatedBlock(parsed, isSending, sendQuery)}
+                        {isAdviceExpanded && renderAdviceBlock(parsed)}
+                        {renderDrawers(parsed)}
                       </div>
                     )}
 
-                    {/* Multi-KPI Topic Correlation Strip */}
-                    {parsed && parsed.relatedKpis.length > 0 && (
-                      <div className="space-y-2 rounded-md border border-border bg-slate-50/60 p-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                            Tương quan KPI cùng chủ đề
-                          </span>
-                          <span className="text-[11px] text-muted-foreground">
-                            Nhấn vào thẻ để hỏi sâu hơn
-                          </span>
-                        </div>
-                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                          {parsed.relatedKpis.map((item) => {
-                            const levelMeta = RELATED_KPI_LEVEL_META[item.level];
-                            return (
-                              <button
-                                key={item.kpiKey}
-                                type="button"
-                                disabled={isSending}
-                                onClick={() =>
-                                  void sendQuery(
-                                    `Phân tích chi tiết chỉ số ${item.name} (${item.kpiKey}), xu hướng gần đây và các cảnh báo liên quan.`
-                                  )
-                                }
-                                className="flex flex-col justify-between gap-1.5 rounded-md border border-border bg-card p-2.5 text-left transition-colors hover:border-primary/40 hover:bg-primary/5 disabled:cursor-not-allowed disabled:opacity-60"
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <span className="line-clamp-2 text-xs font-medium text-muted-foreground">
-                                    {item.name}
-                                  </span>
-                                  <Badge
-                                    variant={levelMeta.variant}
-                                    className="shrink-0 px-1.5 py-0 text-[10px]"
-                                  >
-                                    {levelMeta.label}
-                                  </Badge>
-                                </div>
-                                <div className="font-mono text-base font-bold tabular-nums text-foreground">
-                                  {formatRelatedKpiValue(item.value, item.unit)}
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Anomalies & Disclaimers */}
-                    {parsed &&
-                      (parsed.anomalies.length > 0 || parsed.disclaimers.length > 0) && (
-                        <div className="space-y-2">
-                          {parsed.anomalies.map((anom, idx) => (
-                            <div
-                              key={idx}
-                              className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-                            >
-                              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-                              <span>
-                                <strong>
-                                  {anom.period ? `[${anom.period}] ` : ""}
-                                  Bất thường
-                                  {anom.severity ? ` (${anom.severity.toUpperCase()})` : ""}:
-                                </strong>{" "}
-                                {anom.reason}
+                    {parsed && responseMode === "ranking_table" && (
+                      <div className="space-y-3">
+                        {parsed.summary && renderFormattedText(parsed.summary)}
+                        {parsed.tableRows.length > 0 && tableColumns.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-muted-foreground">
+                                Hiển thị {Math.min(parsed.tableRows.length, 50)} /{" "}
+                                {parsed.tableRows.length} dòng
                               </span>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => downloadCsvRows(parsed.tableRows, turn.id)}
+                                className="h-8 gap-1.5 text-xs"
+                              >
+                                📥 Xuất CSV
+                              </Button>
                             </div>
-                          ))}
-                          {parsed.disclaimers.map((disc, idx) => (
-                            <div
-                              key={`disc-${idx}`}
-                              className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-muted-foreground"
-                            >
-                              {disc}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                    {/* Advice / Approved Actions */}
-                    {parsed && parsed.adviceGroups.length > 0 && (
-                      <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-3">
-                        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                          Gợi ý hành động điều hành
-                        </div>
-                        <ul className="list-disc space-y-1 pl-5 text-sm text-foreground">
-                          {parsed.adviceGroups.flatMap((g, gIdx) =>
-                            g.actions.map((act, aIdx) => (
-                              <li key={`${gIdx}-${aIdx}`}>{act}</li>
-                            ))
-                          )}
-                        </ul>
+                            {renderDataTable(parsed.tableRows, tableColumns, 50)}
+                          </div>
+                        )}
+                        {renderDrawers(parsed)}
                       </div>
                     )}
 
-                    {/* Collapsible Drawers: Explanation, SQL, RAG Citations */}
-                    {parsed && (parsed.explanation || parsed.sql || parsed.citations.length > 0) && (
-                      <div className="space-y-2">
-                        {parsed.explanation && (
-                          <CollapsibleDrawer
-                            title="Công thức & Ý nghĩa nghiệp vụ"
-                            icon={<BookOpen className="h-3.5 w-3.5" />}
-                          >
-                            <div className="space-y-1.5 text-xs text-foreground">
-                              {parsed.explanation.ten && (
-                                <div>
-                                  <span className="font-semibold">Chỉ số: </span>
-                                  {parsed.explanation.ten}
-                                </div>
-                              )}
-                              {parsed.explanation.cong_thuc && (
-                                <div>
-                                  <span className="font-semibold">Công thức: </span>
-                                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono">
-                                    {parsed.explanation.cong_thuc}
-                                  </code>
-                                </div>
-                              )}
-                              {parsed.explanation.y_nghia && (
-                                <div>
-                                  <span className="font-semibold">Ý nghĩa: </span>
-                                  {parsed.explanation.y_nghia}
-                                </div>
-                              )}
-                              {parsed.explanation.narrative && (
-                                <div>
-                                  <span className="font-semibold">Diễn giải: </span>
-                                  {parsed.explanation.narrative}
-                                </div>
-                              )}
+                    {parsed && responseMode === "kpi_deep_dive" && (
+                      <div className="space-y-4">
+                        {parsed.summary && renderFormattedText(parsed.summary)}
+                        {renderFiguresGrid(parsed.figures)}
+                        {renderDataTable(parsed.tableRows, tableColumns, 20)}
+                        {renderTrendAndRelatedBlock(parsed, isSending, sendQuery)}
+                        {renderAdviceBlock(parsed)}
+                        {renderDrawers(parsed)}
+                      </div>
+                    )}
+
+                    {parsed && responseMode === "abstention" && (
+                      <div className="space-y-3">
+                        <div className="flex items-start gap-2.5 rounded-md border border-sky-200 bg-sky-50/70 p-3.5 text-sm text-slate-800">
+                          <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
+                          <div className="space-y-1">
+                            <div className="text-xs font-semibold uppercase tracking-wide text-sky-900">
+                              Thông tin ngoài phạm vi dữ liệu hiện tại
                             </div>
-                          </CollapsibleDrawer>
-                        )}
+                            {parsed.summary && renderFormattedText(parsed.summary)}
+                          </div>
+                        </div>
 
-                        {parsed.sql && (
-                          <CollapsibleDrawer
-                            title="Xem truy vấn SQL"
-                            icon={<Code2 className="h-3.5 w-3.5" />}
-                          >
-                            <pre className="overflow-x-auto rounded-md bg-slate-950 p-3 font-mono text-xs text-slate-100">
-                              {parsed.sql}
-                            </pre>
-                          </CollapsibleDrawer>
-                        )}
-
-                        {parsed.citations.length > 0 && (
-                          <CollapsibleDrawer
-                            title={`Nguồn trích dẫn RAG (${parsed.citations.length})`}
-                            icon={<BookOpen className="h-3.5 w-3.5" />}
-                          >
-                            <div className="space-y-2.5">
-                              {parsed.citations.map((cit, idx) => (
-                                <div
-                                  key={`${cit.citationId}-${idx}`}
-                                  className="rounded border border-border bg-card p-2.5 text-xs"
+                        {abstentionChips.length > 0 && (
+                          <div className="space-y-2 rounded-md border border-border bg-slate-50/60 p-3">
+                            <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                              Bạn có thể hỏi thay thế
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {abstentionChips.map((chip) => (
+                                <button
+                                  key={chip}
+                                  type="button"
+                                  disabled={isSending}
+                                  onClick={() => void sendQuery(chip)}
+                                  className="rounded-full border border-border bg-card px-3 py-1.5 text-left text-xs font-medium text-foreground shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/5 disabled:cursor-not-allowed disabled:opacity-60"
                                 >
-                                  <div className="font-semibold text-foreground">
-                                    [{cit.citationId}] {cit.source}
-                                    {cit.headingPath && (
-                                      <span className="font-normal text-muted-foreground">
-                                        {" "}
-                                        — {cit.headingPath}
-                                      </span>
-                                    )}
-                                  </div>
-                                  {cit.snippet && (
-                                    <p className="mt-1 text-muted-foreground">
-                                      {cit.snippet}
-                                    </p>
-                                  )}
-                                </div>
+                                  {chip}
+                                </button>
                               ))}
                             </div>
-                          </CollapsibleDrawer>
+                          </div>
                         )}
+
+                        {renderDrawers(parsed)}
                       </div>
                     )}
 
@@ -914,40 +1293,42 @@ export function ChatPage() {
                               Chưa đạt
                             </Button>
 
-                            {parsed?.kpiKeys.map((kKey) => {
-                              const mapKey = `${turn.id}:${kKey}`;
-                              const isPinned = Boolean(pinnedMap[mapKey]);
-                              return (
-                                <Button
-                                  key={kKey}
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={Boolean(pinBusy[mapKey]) || isPinned}
-                                  onClick={() => void handlePinKpi(turn.id, kKey)}
-                                  className="h-8 gap-1 px-2.5 text-xs"
-                                >
-                                  {isPinned ? (
-                                    <Check className="h-3.5 w-3.5 text-emerald-600" />
-                                  ) : (
-                                    <Pin className="h-3.5 w-3.5" />
-                                  )}
-                                  {isPinned ? `Đã ghim ${kKey}` : `Ghim ${kKey}`}
-                                </Button>
-                              );
-                            })}
+                            {responseMode !== "abstention" &&
+                              parsed?.kpiKeys.map((kKey) => {
+                                const mapKey = `${turn.id}:${kKey}`;
+                                const isPinned = Boolean(pinnedMap[mapKey]);
+                                return (
+                                  <Button
+                                    key={kKey}
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={Boolean(pinBusy[mapKey]) || isPinned}
+                                    onClick={() => void handlePinKpi(turn.id, kKey)}
+                                    className="h-8 gap-1 px-2.5 text-xs"
+                                  >
+                                    {isPinned ? (
+                                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                                    ) : (
+                                      <Pin className="h-3.5 w-3.5" />
+                                    )}
+                                    {isPinned ? `Đã ghim ${kKey}` : `Ghim ${kKey}`}
+                                  </Button>
+                                );
+                              })}
                           </div>
 
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => openActionModal(turn)}
-                            className="h-8 gap-1.5 text-xs"
-                          >
-                            <Target className="h-3.5 w-3.5" />
-                            Tạo hành động
-                          </Button>
+                          {responseMode !== "abstention" && (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => openActionModal(turn)}
+                              className="h-8 gap-1.5 text-xs"
+                            >
+                              🎯 Tạo hành động
+                            </Button>
+                          )}
                         </div>
 
                         {turnFb && (

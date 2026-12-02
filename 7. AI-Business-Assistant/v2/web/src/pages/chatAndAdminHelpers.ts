@@ -5,6 +5,7 @@ import type {
   AuthEventItem,
   DataProfile,
   RelatedKpiLevel,
+  ResponseMode,
   UserRole,
 } from "@/lib/types";
 import {
@@ -68,6 +69,8 @@ export interface ChatRelatedKpiItem {
 }
 
 export interface ParsedChatAnswer {
+  responseMode: ResponseMode;
+  suggestedQuestions: string[];
   summary: string;
   figures: ChatFigureItem[];
   tableRows: Array<Record<string, unknown>>;
@@ -85,6 +88,75 @@ export interface ParsedChatAnswer {
   agentRoute: string | null;
   kpiKeys: string[];
   disclaimers: string[];
+}
+
+const VALID_RESPONSE_MODES = new Set<string>([
+  "alert_triage",
+  "scalar_fact",
+  "ranking_table",
+  "kpi_deep_dive",
+  "abstention",
+]);
+
+/**
+ * Infer ResponseMode for legacy chat turns that omit `answer.response_mode`.
+ */
+export function inferResponseMode(params: {
+  rawResponseMode?: unknown;
+  intent?: string | null;
+  tableRows: Array<Record<string, unknown>>;
+  figures: ChatFigureItem[];
+  series: NormalizedSeriesPoint[];
+  explanation: ChatExplanation | null;
+  citations: ChatCitation[];
+  adviceGroups: ChatAdviceGroup[];
+  suggestedQuestions: string[];
+}): ResponseMode {
+  if (
+    typeof params.rawResponseMode === "string" &&
+    VALID_RESPONSE_MODES.has(params.rawResponseMode)
+  ) {
+    return params.rawResponseMode as ResponseMode;
+  }
+
+  if (
+    params.intent === "alert" ||
+    (params.tableRows.length > 0 &&
+      params.tableRows.every((r) => "kpi_key" in r && "muc_do" in r))
+  ) {
+    return "alert_triage";
+  }
+
+  if (params.intent === "blocked") {
+    return "abstention";
+  }
+
+  if (params.tableRows.length > 1) {
+    return "ranking_table";
+  }
+
+  if (
+    params.series.length > 0 ||
+    params.explanation !== null ||
+    params.citations.length > 0 ||
+    params.adviceGroups.length > 0
+  ) {
+    return "kpi_deep_dive";
+  }
+
+  if (
+    params.suggestedQuestions.length > 0 &&
+    params.figures.length === 0 &&
+    params.tableRows.length === 0
+  ) {
+    return "abstention";
+  }
+
+  if (params.figures.length > 0) {
+    return "scalar_fact";
+  }
+
+  return "kpi_deep_dive";
 }
 
 function asRecord(val: unknown): Record<string, unknown> | null {
@@ -162,6 +234,8 @@ export function parseChatAnswer(
 ): ParsedChatAnswer {
   if (typeof answer === "string") {
     return {
+      responseMode: "kpi_deep_dive",
+      suggestedQuestions: [],
       summary: answer,
       figures: [],
       tableRows: [],
@@ -415,16 +489,43 @@ export function parseChatAnswer(
     }
   }
 
+  // Suggested questions (for abstention / follow-up chips)
+  const rawSuggested = Array.isArray(obj.suggested_questions)
+    ? obj.suggested_questions
+    : [];
+  const suggestedQuestions = Array.from(
+    new Set(
+      rawSuggested
+        .map((q) => (typeof q === "string" ? q.trim() : ""))
+        .filter(Boolean)
+    )
+  );
+
   // KPI keys deduplication
   const rawKpis: string[] = [
     ...(opts?.responseKpiKeys ?? []),
     ...(Array.isArray(obj.kpi_keys) ? obj.kpi_keys.map(String) : []),
     ...figures.map((f) => f.key ?? ""),
     ...adviceGroups.map((g) => g.kpiKey ?? ""),
+    ...tableRows.map((r) => (typeof r.kpi_key === "string" ? r.kpi_key : "")),
   ];
   const kpiKeys = Array.from(new Set(rawKpis.map((k) => k.trim()).filter(Boolean)));
 
+  const responseMode = inferResponseMode({
+    rawResponseMode: obj.response_mode,
+    intent: opts?.intent,
+    tableRows,
+    figures,
+    series,
+    explanation,
+    citations,
+    adviceGroups,
+    suggestedQuestions,
+  });
+
   return {
+    responseMode,
+    suggestedQuestions,
     summary,
     figures,
     tableRows,
@@ -447,21 +548,45 @@ export function parseChatAnswer(
 
 const ROLE_FALLBACK_QUESTIONS: Record<string, string[]> = {
   ceo: [
-    "Doanh thu thuần tháng này so với tháng trước như thế nào?",
-    "Biên lợi nhuận gộp và công nợ quá hạn hiện tại ra sao?",
+    "Tổng dư nợ ngắn hạn tại các ngân hàng hiện tại là bao nhiêu?",
+    "Dòng tiền ròng của công ty trong các tháng gần đây diễn biến như thế nào?",
     "Những chỉ số nào đang có cảnh báo nghiêm trọng?",
   ],
   ke_toan_truong: [
-    "Tổng công nợ phải thu quá hạn trên 30 ngày là bao nhiêu?",
-    "Dư nợ vay ngắn hạn và dòng tiền thuần tháng này thế nào?",
-    "Tỷ lệ chi phí bán hàng trên doanh thu có biến động bất thường không?",
+    "Dư nợ ngắn hạn và tỷ lệ sử dụng hạn mức tín dụng hiện tại là bao nhiêu?",
+    "Tổng giá trị phải thu khách hàng và giá trị phải trả nhà cung cấp chênh lệch thế nào?",
+    "Những chỉ số nào đang có cảnh báo nghiêm trọng?",
   ],
   quan_ly_kho: [
-    "Giá trị hàng tồn kho hiện tại và số ngày tồn kho bình quân là bao nhiêu?",
-    "Nhóm vật tư/thành phẩm nào đang tồn kho chậm luân chuyển?",
-    "Tỷ lệ giao hàng đúng hạn (OTIF) tháng này đạt bao nhiêu?",
+    "Top 10 mã hàng tồn theo giá trị",
+    "Tổng số lượng hàng tồn kho tại các kho hiện nay là bao nhiêu?",
+    "Giá trị tồn kho thay đổi thế nào trong 6 tháng gần đây?",
   ],
 };
+
+function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  const raw =
+    typeof value === "object" ? JSON.stringify(value) : String(value);
+  if (/[",\r\n]/.test(raw)) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+/**
+ * Serialize table rows to UTF-8 BOM CSV for Excel-compatible download.
+ */
+export function buildCsvContent(rows: Array<Record<string, unknown>>): string {
+  if (!rows || rows.length === 0) return "";
+  const columns = Object.keys(rows[0]);
+  if (columns.length === 0) return "";
+  const header = columns.map(escapeCsvCell).join(",");
+  const lines = rows.map((row) =>
+    columns.map((col) => escapeCsvCell(row[col])).join(",")
+  );
+  return `\uFEFF${[header, ...lines].join("\r\n")}`;
+}
 
 export function buildQuickAskChips(
   role: string | undefined,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AdminSessionItem, AuthEventItem } from "@/lib/types";
 import {
+  buildCsvContent,
   buildQuickAskChips,
   canModifyTargetUser,
   filterAdminSessions,
@@ -211,6 +212,92 @@ describe("Chat helpers", () => {
     expect(formatRelatedKpiValue(0.045, "%")).toBe("4,5%");
     expect(formatRelatedKpiValue(91.82, "%")).toBe("91,8%");
     expect(formatRelatedKpiValue(15_800_000_000, "VND")).toBe("15,80 Tỷ ₫");
+  });
+
+  it("parses all 5 response modes, suggested_questions, and supported role fallback questions", () => {
+    const triage = parseChatAnswer({
+      response_mode: "alert_triage",
+      summary: "Có 1 cảnh báo nghiêm trọng.",
+      table: [{ kpi_key: "ty_le_su_dung_han_muc", muc_do: "nghiem_trong" }],
+    });
+    expect(triage.responseMode).toBe("alert_triage");
+
+    const scalar = parseChatAnswer({
+      response_mode: "scalar_fact",
+      summary: "Dư nợ ngắn hạn đạt 236,42 Tỷ ₫.",
+      figures: [{ key: "du_no_ngan_han", name: "Dư nợ ngắn hạn", value: 236_420_000_000, unit: "VND" }],
+    });
+    expect(scalar.responseMode).toBe("scalar_fact");
+
+    const ranking = parseChatAnswer({
+      response_mode: "ranking_table",
+      summary: "Top 10 mã hàng tồn theo giá trị.",
+      table: [
+        { product_name: "MDF 17mm", total_value: 1_200_000_000 },
+        { product_name: "MFC 18mm", total_value: 950_000_000 },
+      ],
+    });
+    expect(ranking.responseMode).toBe("ranking_table");
+
+    const deepDive = parseChatAnswer({
+      response_mode: "kpi_deep_dive",
+      summary: "Phân tích xu hướng 12 tháng.",
+    });
+    expect(deepDive.responseMode).toBe("kpi_deep_dive");
+
+    const abstention = parseChatAnswer({
+      response_mode: "abstention",
+      summary: "Chưa hỗ trợ chiều nhân viên kinh doanh.",
+      suggested_questions: [
+        "Top 10 mã hàng tồn theo giá trị",
+        "Dư nợ ngắn hạn hiện tại là bao nhiêu?",
+        "Top 10 mã hàng tồn theo giá trị",
+      ],
+    });
+    expect(abstention.responseMode).toBe("abstention");
+    expect(abstention.suggestedQuestions).toHaveLength(2);
+
+    // Fallback inference for legacy turns without response_mode
+    expect(parseChatAnswer({ summary: "Top 2", table: [{ a: 1 }, { a: 2 }] }).responseMode).toBe(
+      "ranking_table"
+    );
+    expect(
+      parseChatAnswer(
+        {
+          summary: "Cảnh báo",
+          table: [{ kpi_key: "ty_le_su_dung_han_muc", muc_do: "nghiem_trong" }],
+        },
+        { intent: "alert" }
+      ).responseMode
+    ).toBe("alert_triage");
+    expect(
+      parseChatAnswer({
+        summary: "Số liệu đơn lẻ",
+        figures: [{ key: "du_no_ngan_han", name: "Dư nợ", value: 100 }],
+      }).responseMode
+    ).toBe("scalar_fact");
+
+    // Supported fallback questions (no unsupported OTIF or chi phí bán hàng)
+    const khoChips = buildQuickAskChips("quan_ly_kho", null);
+    expect(khoChips.join(" ")).not.toContain("OTIF");
+
+    const ceoChips = buildQuickAskChips("ceo", null);
+    expect(ceoChips).toContain("Những chỉ số nào đang có cảnh báo nghiêm trọng?");
+
+    const kttChips = buildQuickAskChips("ke_toan_truong", null);
+    expect(kttChips.join(" ").toLowerCase()).not.toContain("chi phí bán hàng");
+    expect(kttChips).toContain("Những chỉ số nào đang có cảnh báo nghiêm trọng?");
+  });
+
+  it("builds UTF-8 BOM CSV content with proper cell escaping", () => {
+    const csv = buildCsvContent([
+      { "Mã hàng": "MDF-01", "Tên, mô tả": 'Ván "MDF" 17mm', "Giá trị": 1500000 },
+      { "Mã hàng": "MFC-02", "Tên, mô tả": "Dòng 1\nDòng 2", "Giá trị": 2000000 },
+    ]);
+    expect(csv.startsWith("\uFEFF")).toBe(true);
+    expect(csv).toContain('"Tên, mô tả"');
+    expect(csv).toContain('"Ván ""MDF"" 17mm"');
+    expect(csv).toContain('"Dòng 1\nDòng 2"');
   });
 });
 
