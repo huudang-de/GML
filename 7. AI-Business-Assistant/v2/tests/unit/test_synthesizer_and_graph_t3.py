@@ -406,3 +406,344 @@ def test_explainer_picks_kpi_metric_column_over_preceding_count():
     assert "42 VNĐ" not in explanation.narrative
     assert "12,50" in explanation.narrative or "12.500.000.000" in explanation.narrative
     assert "UNGROUNDED_NUMBER" not in warnings
+
+
+class _FakeResult:
+    """Minimal SQLAlchemy-like cursor result for mocked Engine tests."""
+
+    def __init__(self, columns: list[str], rows: list[tuple[Any, ...]]):
+        self._columns = columns
+        self._rows = rows
+        self.returns_rows = True
+
+    def keys(self) -> list[str]:
+        return self._columns
+
+    def fetchmany(self, n: int) -> list[tuple[Any, ...]]:
+        return self._rows[:n]
+
+    def fetchall(self) -> list[Any]:
+        return self._rows
+
+
+class _FakeRowObj:
+    """Attribute-accessible row object mimicking SQLAlchemy Row for app.alert_event."""
+
+    def __init__(self, **kwargs: Any):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+
+class _FakeConn:
+    def __init__(self, handler):
+        self._handler = handler
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, stmt, params=None):
+        sql_text = str(getattr(stmt, "text", stmt))
+        return self._handler(sql_text)
+
+
+class _FakeEngine:
+    def __init__(self, handler):
+        self._handler = handler
+
+    def connect(self):
+        return _FakeConn(self._handler)
+
+
+def _build_mock_ro_engine(overrides: dict[str, float] | None = None) -> _FakeEngine:
+    """Create a deterministic fake read-only engine returning UAT-like values for Golden SQL."""
+    vals = {
+        "ty_le_su_dung_han_muc": 0.9181846724271186,  # >= 0.90 -> nghiem_trong
+        "ltv_ratio": 0.76,                             # >= 0.75 -> canh_bao
+        "ty_le_no_tren_tong_nguon_von": 0.6358,        # >= 0.60 -> canh_bao
+        "vong_quay_hang_ton_kho": 2.5,                 # normal
+        "ty_le_ton_kho_tren_doanh_thu": 4.5564,        # > 4.0 -> nghiem_trong (ai_v_ton_kho + ai_v_bctc)
+        "vong_quay_phai_thu_nam": 2277.0,              # normal
+        "vong_quay_phai_thu_hien_tai": 2.06,           # normal
+        "tien_va_tuong_duong_tien": 91975348608.0,     # normal
+        "lai_suat_tien_gui_binh_quan": 0.0499,         # normal
+        "dong_tien_rong": 74624863959.0,               # normal
+    }
+    if overrides:
+        vals.update(overrides)
+
+    def handler(sql_text: str) -> _FakeResult:
+        s = sql_text.lower()
+        if "principal_balance" in s and "granted_limit" in s:
+            return _FakeResult(["val"], [(vals["ty_le_su_dung_han_muc"],)])
+        if "appraised_value" in s:
+            return _FakeResult(["val"], [(vals["ltv_ratio"],)])
+        if "b01-dn_300" in s:
+            return _FakeResult(["val"], [(vals["ty_le_no_tren_tong_nguon_von"],)])
+        if "b02-dn_11" in s:
+            return _FakeResult(["val"], [(vals["vong_quay_hang_ton_kho"],)])
+        if "b02-dn_10" in s and "ai_v_ton_kho" in s:
+            return _FakeResult(["val"], [(vals["ty_le_ton_kho_tren_doanh_thu"],)])
+        if "b02-dn_10" in s and "avg(ending_debit_balance)" in s:
+            return _FakeResult(["val"], [(vals["vong_quay_phai_thu_nam"],)])
+        if "b02-dn_10" in s and "sum(ending_debit_balance)" in s:
+            return _FakeResult(["val"], [(vals["vong_quay_phai_thu_hien_tai"],)])
+        if "b01-dn_110" in s:
+            return _FakeResult(["val"], [(vals["tien_va_tuong_duong_tien"],)])
+        if "interest_rate" in s:
+            return _FakeResult(["val"], [(vals["lai_suat_tien_gui_binh_quan"],)])
+        if "debit_amount - credit_amount" in s:
+            return _FakeResult(["val"], [(vals["dong_tien_rong"],)])
+        return _FakeResult(["val"], [(None,)])
+
+    return _FakeEngine(handler)
+
+
+def test_live_alert_triage_and_abstention_modes_in_analytical_graph(monkeypatch):
+    """Task 2: End-to-end alert_triage (RBAC + live threshold scan) and abstention in analytical graph."""
+    import db.apply_db as apply_db
+    from app.orchestration.graph import build_analytical_graph
+
+    fake_ro = _build_mock_ro_engine()
+    fake_app = _FakeEngine(lambda _sql: _FakeResult([], []))
+    monkeypatch.setattr(apply_db, "get_ro_engine", lambda *a, **kw: fake_ro)
+    monkeypatch.setattr(apply_db, "get_app_engine", lambda *a, **kw: fake_app)
+
+    graph = build_analytical_graph()
+
+    # Mode 1: CEO asking critical alerts -> alert_triage with ty_le_su_dung_han_muc (>= 90%), NOT dong_tien_ra!
+    res_ceo = graph.invoke({
+        "request_id": "req-alert-ceo",
+        "user": {"id": "usr_ceo", "role": "ceo"},
+        "session_id": "s-alert",
+        "query": "Những chỉ số nào đang có cảnh báo nghiêm trọng?",
+        "data_profile": "real",
+    })
+    ans_ceo = res_ceo["answer"]
+    assert ans_ceo["response_mode"] == "alert_triage"
+    assert ans_ceo["trend"] is None
+    triage_keys = [row["kpi_key"] for row in ans_ceo["table"]]
+    assert "ty_le_su_dung_han_muc" in triage_keys
+    assert "dong_tien_ra" not in triage_keys
+    # Severity filter: canh_bao KPIs (ltv_ratio=0.76, debt/equity=0.6358) excluded on critical query
+    assert "ltv_ratio" not in triage_keys
+    assert "ty_le_no_tren_tong_nguon_von" not in triage_keys
+    # Table columns & advice populated
+    for row in ans_ceo["table"]:
+        assert {"kpi_key", "ten_chi_so", "gia_tri", "don_vi", "nguong_vi_pham", "muc_do", "tham_quyen"} <= set(row.keys())
+        assert row["muc_do"] == "nghiem_trong"
+    assert any(a["kpi_key"] == "ty_le_su_dung_han_muc" and len(a["actions"]) > 0 for a in ans_ceo["advice"])
+
+    # RBAC check: quan_ly_kho must NEVER see financial alerts (ty_le_su_dung_han_muc)
+    res_kho = graph.invoke({
+        "request_id": "req-alert-kho",
+        "user": {"id": "usr_kho", "role": "quan_ly_kho"},
+        "session_id": "s-alert-kho",
+        "query": "Những chỉ số nào đang có cảnh báo nghiêm trọng?",
+        "data_profile": "real",
+    })
+    kho_keys = [row["kpi_key"] for row in res_kho["answer"]["table"]]
+    assert "ty_le_su_dung_han_muc" not in kho_keys
+    assert kho_keys == []
+
+    # Mode 5: Unsupported breakdown -> abstention with clean copy & suggested_questions
+    res_abs = graph.invoke({
+        "request_id": "req-abs",
+        "user": {"id": "usr_ceo", "role": "ceo"},
+        "session_id": "s-abs",
+        "query": "Top 10 nhân viên kinh doanh có doanh số cao nhất",
+        "data_profile": "real",
+    })
+    ans_abs = res_abs["answer"]
+    assert ans_abs["response_mode"] == "abstention"
+    assert "ABSTAIN_UNSUPPORTED_BREAKDOWN" not in ans_abs["summary"]
+    assert len(ans_abs["suggested_questions"]) >= 2
+
+
+def test_alert_summary_severity_filtering_dedup_and_rbac_on_db_rows():
+    """Review Focus #2 & #3: Severity filtering, DB+live dedup preferring nghiem_trong, and RBAC on DB rows."""
+    from app.orchestration.graph import create_alert_summary_node
+
+    db_rows = [
+        # Duplicate kpi_key with lower severity than live scan -> live nghiem_trong must win
+        _FakeRowObj(
+            id=1,
+            rule_id="AL-001",
+            kpi_key="ty_le_su_dung_han_muc",
+            severity="canh_bao",
+            message="Cảnh báo hạn mức cũ",
+            value=0.72,
+            threshold=">= 0.70",
+        ),
+        # DB-only critical alert on financial KPI (must be hidden from quan_ly_kho)
+        _FakeRowObj(
+            id=2,
+            rule_id="AL-002",
+            kpi_key="dong_tien_rong",
+            severity="canh_bao",
+            message="Dòng tiền ròng âm nhẹ",
+            value=-500000000.0,
+            threshold="< 0",
+        ),
+    ]
+    fake_app = _FakeEngine(lambda _sql: _FakeResult(["id"], db_rows))
+    fake_ro = _build_mock_ro_engine()
+    node = create_alert_summary_node(app_engine=fake_app, ro_engine=fake_ro)
+
+    # 1. General open-alerts query returns both nghiem_trong and canh_bao, deduplicated by kpi_key
+    res_all = node({
+        "user": {"id": "u1", "role": "ceo"},
+        "query": "Có cảnh báo nào đang mở?",
+        "data_profile": "real",
+    })
+    alerts_all = res_all["alerts"]
+    by_key = {a["kpi_key"]: a for a in alerts_all}
+    assert len(alerts_all) == len(by_key), "Alerts must be deduplicated by kpi_key"
+    assert by_key["ty_le_su_dung_han_muc"]["severity"] == "nghiem_trong"
+    assert by_key["ltv_ratio"]["severity"] == "canh_bao"
+    assert by_key["dong_tien_rong"]["severity"] == "canh_bao"
+
+    # 2. Critical-only query filters out canh_bao
+    res_crit = node({
+        "user": {"id": "u1", "role": "ceo"},
+        "query": "Những chỉ số nào đang có cảnh báo nghiêm trọng?",
+        "data_profile": "real",
+    })
+    crit_severities = {a["severity"] for a in res_crit["alerts"]}
+    assert crit_severities == {"nghiem_trong"}
+    assert "ltv_ratio" not in {a["kpi_key"] for a in res_crit["alerts"]}
+
+    # 3. Query with 'tất cả' + 'nghiêm trọng' keeps both severities
+    res_both = node({
+        "user": {"id": "u1", "role": "ceo"},
+        "query": "Hiển thị tất cả cảnh báo nghiêm trọng và cảnh báo",
+        "data_profile": "real",
+    })
+    assert {"nghiem_trong", "canh_bao"} <= {a["severity"] for a in res_both["alerts"]}
+
+    # 4. RBAC: quan_ly_kho sees 0 financial alerts even when app.alert_event has financial rows
+    res_kho = node({
+        "user": {"id": "u2", "role": "quan_ly_kho"},
+        "query": "Có cảnh báo nào đang mở?",
+        "data_profile": "real",
+    })
+    assert res_kho["alerts"] == []
+
+    # 5. RBAC: ke_toan_truong sees financial alerts but never ai_v_ton_kho alerts
+    res_ktt = node({
+        "user": {"id": "u3", "role": "ke_toan_truong"},
+        "query": "Có cảnh báo nào đang mở?",
+        "data_profile": "real",
+    })
+    ktt_keys = {a["kpi_key"] for a in res_ktt["alerts"]}
+    assert "ty_le_su_dung_han_muc" in ktt_keys
+    assert "ty_le_ton_kho_tren_doanh_thu" not in ktt_keys
+    assert "vong_quay_hang_ton_kho" not in ktt_keys
+
+
+def test_alert_summary_node_handles_db_errors_gracefully():
+    """create_alert_summary_node must not crash if app_engine or ro_engine fails."""
+    from app.orchestration.graph import create_alert_summary_node
+
+    def broken_handler(_sql: str):
+        raise RuntimeError("PostgreSQL connection refused")
+
+    broken_engine = _FakeEngine(broken_handler)
+    working_ro = _build_mock_ro_engine()
+
+    # app_engine fails -> live scan on ro_engine still succeeds
+    node_app_down = create_alert_summary_node(app_engine=broken_engine, ro_engine=working_ro)
+    res1 = node_app_down({"user": {"id": "u1", "role": "ceo"}, "query": "Có cảnh báo nào đang mở?", "data_profile": "real"})
+    assert any(a["kpi_key"] == "ty_le_su_dung_han_muc" for a in res1["alerts"])
+
+    # Both engines fail -> returns empty alerts gracefully without raising
+    node_all_down = create_alert_summary_node(app_engine=broken_engine, ro_engine=broken_engine)
+    res2 = node_all_down({"user": {"id": "u1", "role": "ceo"}, "query": "Có cảnh báo nào đang mở?", "data_profile": "real"})
+    assert res2["alerts"] == []
+
+
+def test_synthesizer_five_modes_and_clarify_abstention():
+    """Verify all 5 ResponseModes in run_synthesizer and create_clarify_node (Review Focus #5)."""
+    # 1. scalar_fact still populates trend and advice when available
+    scalar_state: ChatState = {
+        "request_id": "req-scalar-mode",
+        "response_mode": "scalar_fact",
+        "data_profile": "real",
+        "sql": {
+            "sql": "SELECT 236065233815.0 AS du_no_ngan_han",
+            "columns": ["du_no_ngan_han"],
+            "rows": [{"du_no_ngan_han": 236065233815.0}],
+            "row_count": 1,
+            "status": "ok",
+            "confidence": 0.95,
+            "source_query_id": "sql-scalar-mode",
+        },
+        "kpi_keys": ["du_no_ngan_han"],
+        "trend": {
+            "kpi_key": "du_no_ngan_han",
+            "data_coverage": 6,
+            "series": [{"period": "2026-07", "value": 236065233815.0}],
+            "source_query_id": "sql-scalar-mode",
+        },
+        "advice": [
+            {
+                "kpi_key": "ty_le_su_dung_han_muc",
+                "level": "nghiem_trong",
+                "actions": ["Báo cáo ngay CEO."],
+                "authority_role": "ceo",
+                "disclaimer": "Gợi ý tham khảo từ quy tắc nghiệp vụ, cần người có thẩm quyền quyết định",
+            }
+        ],
+    }
+    ans_scalar, _ = run_synthesizer(scalar_state)
+    assert ans_scalar.response_mode == "scalar_fact"
+    assert ans_scalar.trend is not None
+    assert len(ans_scalar.advice) == 1
+
+    # 2. ranking_table automatically set when len(table_rows) > 1
+    ranking_state: ChatState = {
+        "request_id": "req-rank-mode",
+        "data_profile": "real",
+        "sql": {
+            "sql": "SELECT product_name, total_value FROM ai_views.ai_v_ton_kho",
+            "columns": ["product_name", "total_value"],
+            "rows": [
+                {"product_name": "Ván A", "total_value": 5000000000.0},
+                {"product_name": "Ván B", "total_value": 3000000000.0},
+            ],
+            "row_count": 2,
+            "status": "ok",
+            "confidence": 0.9,
+            "source_query_id": "sql-rank-mode",
+        },
+    }
+    ans_rank, _ = run_synthesizer(ranking_state)
+    assert ans_rank.response_mode == "ranking_table"
+    assert len(ans_rank.table) == 2
+
+    # 3. blocked intent -> abstention with role suggested_questions
+    blocked_state: ChatState = {
+        "request_id": "req-blocked-mode",
+        "user": {"id": "u-ktt", "role": "ke_toan_truong"},
+        "intent": "blocked",
+        "errors": ["Truy vấn bị từ chối do vượt quyền."],
+    }
+    ans_blocked, _ = run_synthesizer(blocked_state)
+    assert ans_blocked.response_mode == "abstention"
+    assert len(ans_blocked.suggested_questions) >= 2
+
+    # 4. clarify_node -> abstention, clean Vietnamese message (no ABSTAIN_* prefix), role suggested_questions
+    clarify = create_clarify_node()
+    res_clarify = clarify({
+        "request_id": "req-clarify-abs",
+        "user": {"id": "u-kho", "role": "quan_ly_kho"},
+        "errors": ["ABSTAIN_UNSUPPORTED_BREAKDOWN: Top 10 nhân viên kinh doanh"],
+        "warnings": [],
+    })
+    ans_clarify = res_clarify["answer"]
+    assert ans_clarify["response_mode"] == "abstention"
+    assert "ABSTAIN_UNSUPPORTED_BREAKDOWN" not in ans_clarify["summary"]
+    assert len(ans_clarify["suggested_questions"]) >= 2
+    assert any("tồn kho" in q.lower() or "mã sản phẩm" in q.lower() for q in ans_clarify["suggested_questions"])

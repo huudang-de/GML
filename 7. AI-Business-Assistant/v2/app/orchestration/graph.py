@@ -1,6 +1,8 @@
 """LangGraph StateGraph orchestration pipeline."""
 
 from collections.abc import Callable
+import logging
+import re
 import time
 from typing import Any
 
@@ -9,13 +11,22 @@ from langgraph.graph.state import CompiledStateGraph
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
-from app.agents.intent import classify_intent_heuristic, classify_response_mode
+from app.agents.intent import classify_intent_heuristic, classify_response_mode, remove_accents
 from app.orchestration.routing import (
     route_after_confidence,
     route_after_intent,
     route_after_join,
 )
 from app.orchestration.state import ChatState, Intent
+
+logger = logging.getLogger(__name__)
+
+_ALERT_SEVERITY_RANK: dict[str, int] = {
+    "nghiem_trong": 2,
+    "critical": 2,
+    "canh_bao": 1,
+    "warning": 1,
+}
 
 
 def _default_guard_input(state: ChatState) -> dict[str, Any]:
@@ -224,55 +235,230 @@ def create_classify_intent_node(
     return classify_intent_node
 
 
+def _normalize_alert_severity(severity: str | None) -> str:
+    """Normalize alert severity strings to canonical Vietnamese levels."""
+    s = (severity or "canh_bao").strip().lower()
+    if s in ("nghiem_trong", "critical"):
+        return "nghiem_trong"
+    if s in ("canh_bao", "warning"):
+        return "canh_bao"
+    return s
+
+
+def _merge_alert_item(by_kpi: dict[str, dict[str, Any]], item: dict[str, Any]) -> None:
+    """Merge an alert dict into by_kpi, deduplicating by kpi_key and preferring nghiem_trong > canh_bao."""
+    kpi_key = item["kpi_key"]
+    existing = by_kpi.get(kpi_key)
+    if existing is None:
+        by_kpi[kpi_key] = item
+        return
+
+    new_rank = _ALERT_SEVERITY_RANK.get(item.get("severity", ""), 0)
+    old_rank = _ALERT_SEVERITY_RANK.get(existing.get("severity", ""), 0)
+    if new_rank > old_rank:
+        if existing.get("id") is not None and item.get("id") is None:
+            item["id"] = existing["id"]
+        if existing.get("rule_id") is not None and item.get("rule_id") is None:
+            item["rule_id"] = existing["rule_id"]
+        by_kpi[kpi_key] = item
+    elif new_rank == old_rank and item.get("source") == "live_scan":
+        if existing.get("id") is not None:
+            item["id"] = existing["id"]
+        if existing.get("rule_id") is not None:
+            item["rule_id"] = existing["rule_id"]
+        by_kpi[kpi_key] = item
+
+
 def create_alert_summary_node(
     app_engine: Engine | None = None,
+    ro_engine: Engine | None = None,
     settings: Any = None,
 ) -> Callable[[ChatState], dict[str, Any]]:
-    """Create a LangGraph node that queries unacknowledged alerts from app.alert_event filtered by RBAC."""
-    from app.core.security import get_allowed_views
-    from app.knowledge.loader import get_kpi
-    from db.apply_db import get_app_engine
+    """Create a LangGraph node that combines RBAC-filtered app.alert_event rows with live KPI threshold scans."""
+    from app.agents.advisor import MANDATORY_DISCLAIMER, evaluate_kpi_threshold_level
+    from app.agents.explainer import format_metric_value
+    from app.core.security import can_access_kpi, get_allowed_views
+    from app.knowledge.loader import get_business_actions, get_kpi, load_golden_queries, load_kpis
+    from app.sql.executor import execute_validated_sql
+    from app.sql.validator import validate
+    import db.apply_db as apply_db
+
+    def _resolve_advice_meta(kpi_key: str, severity: str) -> tuple[str | None, list[str], str]:
+        try:
+            rule = get_business_actions(kpi_key, severity)
+            return (
+                rule.get("authority_role"),
+                list(rule.get("actions") or []),
+                rule.get("disclaimer", MANDATORY_DISCLAIMER),
+            )
+        except KeyError:
+            return None, [], MANDATORY_DISCLAIMER
 
     def alert_summary_node(state: ChatState) -> dict[str, Any]:
-        engine = app_engine or get_app_engine(profile=state.get("data_profile", "real"))
         user = state.get("user") or {}
         role = user.get("role", "ceo")
+        data_profile = state.get("data_profile", "real")
         allowed_views = get_allowed_views(role)
+        by_kpi: dict[str, dict[str, Any]] = {}
 
-        alerts: list[dict[str, Any]] = []
+        # 1. Fetch unacknowledged rows from app.alert_event, strictly filtered by can_access_kpi
         try:
+            target_app_engine = app_engine
+            if target_app_engine is None:
+                app_uri = settings.get_app_uri(profile=data_profile) if settings else None
+                target_app_engine = apply_db.get_app_engine(app_uri=app_uri, profile=data_profile)
+
             stmt = sa.text("""
                 SELECT id, rule_id, kpi_key, severity, message, value, threshold, created_at
                 FROM app.alert_event
                 WHERE is_acknowledged = FALSE
                 ORDER BY created_at DESC;
             """)
-            with engine.connect() as conn:
+            with target_app_engine.connect() as conn:
                 rows = conn.execute(stmt).fetchall()
 
             for r in rows:
+                if not can_access_kpi(role, r.kpi_key):
+                    continue
+                sev = _normalize_alert_severity(getattr(r, "severity", None))
+                kpi_name = r.kpi_key
+                unit = ""
+                threshold_expr = str(getattr(r, "threshold", "") or "")
                 try:
                     kpi_def = get_kpi(r.kpi_key)
-                    if kpi_def.nguon_view not in allowed_views:
-                        continue
-                except Exception:
+                    kpi_name = kpi_def.ten
+                    unit = kpi_def.don_vi
+                    if not threshold_expr and kpi_def.nguong:
+                        threshold_expr = str(kpi_def.nguong.get(sev, ""))
+                except KeyError:
                     pass
-                alerts.append({
-                    "id": r.id,
-                    "rule_id": r.rule_id,
-                    "kpi_key": r.kpi_key,
-                    "severity": r.severity,
-                    "message": r.message,
-                    "value": r.value,
-                    "threshold": r.threshold,
-                })
-        except Exception as e:
-            return {"alerts": [], "errors": [f"alert_summary error: {e}"], "trace": [{"node": "alert_summary", "alerts_count": 0}]}
+                authority_role, actions, disclaimer = _resolve_advice_meta(r.kpi_key, sev)
+                _merge_alert_item(
+                    by_kpi,
+                    {
+                        "id": getattr(r, "id", None),
+                        "rule_id": getattr(r, "rule_id", None),
+                        "kpi_key": r.kpi_key,
+                        "kpi_name": kpi_name,
+                        "unit": unit,
+                        "severity": sev,
+                        "message": getattr(r, "message", ""),
+                        "value": getattr(r, "value", None),
+                        "threshold": getattr(r, "threshold", None),
+                        "threshold_expr": threshold_expr,
+                        "authority_role": authority_role,
+                        "actions": actions,
+                        "disclaimer": disclaimer,
+                        "source": "db",
+                    },
+                )
+        except Exception as exc:
+            logger.warning("alert_summary failed querying app.alert_event: %s", exc)
 
-        return {
+        # 2. Live scan of all RBAC-accessible KPIs with non-empty threshold definitions
+        if allowed_views:
+            try:
+                target_ro_engine = ro_engine
+                if target_ro_engine is None:
+                    ro_uri = settings.get_ro_uri(profile=data_profile) if settings else None
+                    target_ro_engine = apply_db.get_ro_engine(ro_uri=ro_uri, profile=data_profile)
+
+                kpis = load_kpis()
+                golden_queries = load_golden_queries()
+                gq_by_id = {gq.id: gq for gq in golden_queries}
+                gq_by_kpi = {gq.kpi_key: gq for gq in golden_queries if gq.kpi_key}
+
+                for kpi_key, kpi_def in kpis.items():
+                    if not kpi_def.nguong or not can_access_kpi(role, kpi_key):
+                        continue
+                    gq = gq_by_id.get(kpi_def.golden_ref) or gq_by_kpi.get(kpi_key)
+                    if not gq or not gq.sql_text.strip():
+                        continue
+                    try:
+                        validated_sql = validate(gq.sql_text, allowed_tables=allowed_views)
+                        exec_res = execute_validated_sql(
+                            validated_sql,
+                            profile=data_profile,
+                            engine=target_ro_engine,
+                        )
+                        if exec_res.status != "ok" or not exec_res.rows:
+                            continue
+                        first_row = exec_res.rows[0]
+                        if gq.value_column and gq.value_column in first_row:
+                            val_raw = first_row[gq.value_column]
+                        else:
+                            val_raw = next(iter(first_row.values()), None)
+                        if val_raw is None or isinstance(val_raw, bool):
+                            continue
+                        val = float(val_raw)
+                        level = evaluate_kpi_threshold_level(kpi_key, val)
+                        if level is None:
+                            continue
+                        threshold_expr = str(kpi_def.nguong.get(level, ""))
+                        authority_role, actions, disclaimer = _resolve_advice_meta(kpi_key, level)
+                        formatted_val = format_metric_value(val, kpi_def.don_vi)
+                        level_label = "nghiêm trọng" if level == "nghiem_trong" else "cảnh báo"
+                        message = (
+                            f"{kpi_def.ten} đạt {formatted_val}, "
+                            f"vi phạm ngưỡng {level_label} ({threshold_expr})."
+                        )
+                        _merge_alert_item(
+                            by_kpi,
+                            {
+                                "id": None,
+                                "rule_id": f"LIVE_{kpi_key}",
+                                "kpi_key": kpi_key,
+                                "kpi_name": kpi_def.ten,
+                                "unit": kpi_def.don_vi,
+                                "severity": level,
+                                "message": message,
+                                "value": val,
+                                "threshold": threshold_expr,
+                                "threshold_expr": threshold_expr,
+                                "authority_role": authority_role,
+                                "actions": actions,
+                                "disclaimer": disclaimer,
+                                "source": "live_scan",
+                            },
+                        )
+                    except Exception as exc:
+                        logger.warning("alert_summary live scan skipped KPI '%s': %s", kpi_key, exc)
+            except Exception as exc:
+                logger.warning("alert_summary failed initializing ro_engine for live scan: %s", exc)
+
+        alerts = sorted(
+            by_kpi.values(),
+            key=lambda a: (-_ALERT_SEVERITY_RANK.get(a.get("severity", ""), 0), a.get("kpi_key", "")),
+        )
+
+        # 3. Severity filter based on user query
+        raw_query = (state.get("standalone_query") or state.get("query") or "").lower().strip()
+        q_unaccent = remove_accents(raw_query)
+        wants_all = (
+            "tat ca" in q_unaccent
+            or "toan bo" in q_unaccent
+            or bool(re.search(r"\ball\b", q_unaccent))
+        )
+        wants_critical_only = (
+            not wants_all
+            and any(kw in q_unaccent for kw in ("nghiem trong", "khan cap", "critical"))
+        )
+        if wants_critical_only:
+            alerts = [a for a in alerts if a.get("severity") == "nghiem_trong"]
+
+        update: dict[str, Any] = {
             "alerts": alerts,
-            "trace": [{"node": "alert_summary", "alerts_count": len(alerts)}],
+            "trace": [
+                {
+                    "node": "alert_summary",
+                    "alerts_count": len(alerts),
+                    "critical_only_filter": wants_critical_only,
+                }
+            ],
         }
+        if data_profile == "synth":
+            update["warnings"] = ["SYNTHETIC_DATA"]
+        return update
 
     return alert_summary_node
 
@@ -372,6 +558,8 @@ def build_analytical_graph(
     rag_retriever: Any = None,
     settings: Any = None,
     node_overrides: dict[str, Callable[[ChatState], dict[str, Any]]] | None = None,
+    app_engine: Engine | None = None,
+    ro_engine: Engine | None = None,
 ) -> CompiledStateGraph:
     """Build LangGraph StateGraph wiring all T2-RAG and T3 analytical agents into a composite pipeline.
 
@@ -379,6 +567,7 @@ def build_analytical_graph(
     - classify_intent: intent routing using classify_intent_heuristic
     - sql_lookup: SQLAgent pipeline node
     - rag_lookup: RAGAgent semantic retrieval node
+    - alert_summary: live RBAC-filtered KPI threshold & app.alert_event triage node
     - explain: ExplainerAgent KPI narrative node
     - trend: TrendAnalystAgent time-series anomaly node
     - advise: DecisionAdvisorAgent recommendation node
@@ -398,6 +587,11 @@ def build_analytical_graph(
     overrides: dict[str, Callable[[ChatState], dict[str, Any]]] = {
         "sql_lookup": create_sql_lookup_node(llm_client=sql_llm_client, settings=settings),
         "rag_lookup": create_rag_lookup_node(retriever=rag_retriever, llm_client=text_llm_client),
+        "alert_summary": create_alert_summary_node(
+            app_engine=app_engine,
+            ro_engine=ro_engine,
+            settings=settings,
+        ),
         "explain": create_explain_node(llm_client=text_llm_client),
         "trend": create_trend_node(),
         "advise": create_advise_node(llm_client=text_llm_client),
@@ -420,6 +614,7 @@ def build_v2_graph(
     app_engine: Engine | None = None,
     settings: Any = None,
     node_overrides: dict[str, Callable[[ChatState], dict[str, Any]]] | None = None,
+    ro_engine: Engine | None = None,
 ) -> CompiledStateGraph:
     """Build the production full-orchestrator LangGraph pipeline wiring all 14 nodes with latency tracing.
 
@@ -455,7 +650,11 @@ def build_v2_graph(
         "classify_intent": create_classify_intent_node(intent_llm_client=intent_llm_client),
         "sql_lookup": create_sql_lookup_node(llm_client=sql_llm_client, settings=settings),
         "rag_lookup": create_rag_lookup_node(retriever=rag_retriever, llm_client=text_llm_client),
-        "alert_summary": create_alert_summary_node(app_engine=app_engine, settings=settings),
+        "alert_summary": create_alert_summary_node(
+            app_engine=app_engine,
+            ro_engine=ro_engine,
+            settings=settings,
+        ),
         "join": _default_join,
         "explain": create_explain_node(llm_client=text_llm_client),
         "trend": create_trend_node(),

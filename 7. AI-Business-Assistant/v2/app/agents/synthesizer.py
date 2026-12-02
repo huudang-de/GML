@@ -9,15 +9,17 @@ Specifications:
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Callable
+import re
+from typing import Any, Callable, Literal
 
+from app.agents.advisor import MANDATORY_DISCLAIMER
 from app.agents.explainer import format_metric_value
 from app.agents.grounding import verify_numerical_grounding
 from app.agents.llm_text import TextLLMClient, create_text_llm_client
 from app.agents.models import Advice, Answer, Explanation, Figure, Source, Trend
 from app.core.config import Settings, get_settings
-from app.knowledge.loader import get_kpi
-from app.orchestration.state import ChatState
+from app.knowledge.loader import get_business_actions, get_kpi, load_role_profiles
+from app.orchestration.state import ChatState, ResponseMode
 
 
 _METRIC_COLUMN_LABELS: dict[str, tuple[str, str]] = {
@@ -171,6 +173,161 @@ def verify_figure_provenance(
     return verified, warnings
 
 
+def _get_suggested_questions_for_role(role: str) -> list[str]:
+    """Retrieve role-specific suggested questions from role_profiles.yaml."""
+    profiles = load_role_profiles()
+    profile = profiles.get((role or "").strip().lower())
+    if not profile:
+        return []
+    return list(profile.suggested_questions or [])
+
+
+def _format_abstention_reason(errors: list[str]) -> str:
+    """Format internal abstention/error codes into clean human-readable Vietnamese text."""
+    if not errors:
+        return "Yêu cầu cần làm rõ thêm thông tin hoặc chưa tìm thấy nguồn dữ liệu phù hợp."
+
+    cleaned_parts: list[str] = []
+    for raw_err in errors:
+        err = (raw_err or "").strip()
+        if not err:
+            continue
+        if err.startswith("ABSTAIN_UNSUPPORTED_BREAKDOWN:"):
+            cleaned_parts.append(
+                "Hệ thống hiện chưa hỗ trợ phân tích hoặc xếp hạng theo chiều dữ liệu này trong phạm vi báo cáo chuẩn."
+            )
+        elif err.startswith("ABSTAIN_LOW_SIMILARITY"):
+            cleaned_parts.append(
+                "Không tìm thấy chỉ số tài chính hoặc mẫu truy vấn phù hợp với câu hỏi trong hệ thống."
+            )
+        elif err == "RBAC_DENIED":
+            cleaned_parts.append(
+                "Vai trò hiện tại không có quyền truy cập vào nhóm dữ liệu hoặc chỉ số này."
+            )
+        else:
+            stripped = re.sub(r"^ABSTAIN_[A-Z0-9_]+(?:\s*\([^)]*\))?:\s*", "", err).strip()
+            cleaned_parts.append(stripped or "Dữ liệu hiện tại chưa đủ để trả lời chính xác yêu cầu này.")
+
+    if not cleaned_parts:
+        return "Yêu cầu cần làm rõ thêm thông tin hoặc chưa tìm thấy nguồn dữ liệu phù hợp."
+    return " ".join(dict.fromkeys(cleaned_parts))
+
+
+def _build_alert_triage_answer(
+    state: ChatState,
+    request_id: str,
+    warnings: list[str],
+) -> Answer:
+    """Build structured alert_triage Answer with table rows, Advice objects, and Vietnamese summary."""
+    alerts = state.get("alerts") or []
+    alert_table: list[dict[str, Any]] = []
+    alert_advices: list[Advice] = []
+    seen_advice_keys: set[tuple[str, str]] = set()
+    alert_lines: list[str] = []
+    critical_count = 0
+    warning_count = 0
+
+    for a in alerts:
+        kpi_key = str(a.get("kpi_key") or "")
+        raw_sev = str(a.get("severity") or "canh_bao").strip().lower()
+        level: Literal["nghiem_trong", "canh_bao"] = (
+            "nghiem_trong" if raw_sev in ("nghiem_trong", "critical") else "canh_bao"
+        )
+        if level == "nghiem_trong":
+            critical_count += 1
+        else:
+            warning_count += 1
+
+        kpi_name = str(a.get("kpi_name") or "")
+        unit = str(a.get("unit") or "")
+        threshold_expr = a.get("threshold_expr")
+        if not kpi_name or not unit or threshold_expr is None:
+            try:
+                kpi_def = get_kpi(kpi_key)
+                kpi_name = kpi_name or kpi_def.ten
+                unit = unit or kpi_def.don_vi
+                if threshold_expr is None and kpi_def.nguong:
+                    threshold_expr = kpi_def.nguong.get(level)
+            except Exception:
+                pass
+        kpi_name = kpi_name or kpi_key
+        nguong_vi_pham = str(
+            threshold_expr if threshold_expr is not None else (a.get("threshold") or "")
+        )
+
+        authority_role = str(a.get("authority_role") or "")
+        actions = list(a.get("actions") or [])
+        disclaimer = str(a.get("disclaimer") or MANDATORY_DISCLAIMER)
+        if not actions or not authority_role:
+            try:
+                rule = get_business_actions(kpi_key, level)
+                authority_role = authority_role or str(rule.get("authority_role") or "ceo")
+                if not actions:
+                    actions = list(rule.get("actions") or [])
+                disclaimer = str(rule.get("disclaimer") or disclaimer)
+            except KeyError:
+                authority_role = authority_role or "ceo"
+
+        norm_val = _normalize_cell_value(a.get("value"))
+        alert_table.append({
+            "kpi_key": kpi_key,
+            "ten_chi_so": kpi_name,
+            "gia_tri": norm_val,
+            "don_vi": unit,
+            "nguong_vi_pham": nguong_vi_pham,
+            "muc_do": level,
+            "tham_quyen": authority_role,
+        })
+
+        if actions and (kpi_key, level) not in seen_advice_keys:
+            seen_advice_keys.add((kpi_key, level))
+            alert_advices.append(
+                Advice(
+                    kpi_key=kpi_key,
+                    level=level,
+                    actions=actions,
+                    authority_role=authority_role,
+                    disclaimer=disclaimer,
+                )
+            )
+
+        val_display = (
+            format_metric_value(float(norm_val), unit)
+            if isinstance(norm_val, (int, float)) and not isinstance(norm_val, bool)
+            else str(norm_val if norm_val is not None else "N/A")
+        )
+        sev_label = "NGHIÊM TRỌNG" if level == "nghiem_trong" else "CẢNH BÁO"
+        alert_lines.append(
+            f"- [{sev_label}] {kpi_name}: {val_display} "
+            f"(ngưỡng: {nguong_vi_pham or 'N/A'}, thẩm quyền: {authority_role})"
+        )
+
+    if not alerts:
+        summary = "Hiện tại không ghi nhận cảnh báo nào đang vượt ngưỡng trong phạm vi phân quyền của bạn."
+    else:
+        summary = (
+            f"Hệ thống ghi nhận {len(alerts)} cảnh báo đang kích hoạt "
+            f"({critical_count} nghiêm trọng, {warning_count} cảnh báo):\n"
+            + "\n".join(alert_lines)
+        )
+
+    return Answer(
+        summary=summary,
+        figures=[],
+        table=alert_table,
+        explanation=None,
+        trend=None,
+        advice=alert_advices,
+        sql=None,
+        sources=[],
+        confidence=0.90,
+        warnings=warnings,
+        request_id=request_id,
+        response_mode="alert_triage",
+        suggested_questions=[],
+    )
+
+
 def run_synthesizer(
     state: ChatState,
     llm_client: TextLLMClient | None = None,
@@ -189,12 +346,19 @@ def run_synthesizer(
     intent = state.get("intent")
     errors = state.get("errors") or []
     warnings = list(dict.fromkeys(state.get("warnings") or []))
+    user = state.get("user") or {}
+    role = user.get("role", "ceo")
 
-    # Case 1: Blocked intent (TC-T4-04)
+    # Case 1: Blocked intent (TC-T4-04) -> abstention
     if intent == "blocked":
-        refusal_reason = errors[0] if errors else "Yêu cầu bị từ chối do vi phạm an toàn hoặc phân quyền."
+        refusal_reason = (
+            _format_abstention_reason(errors)
+            if errors
+            else "Yêu cầu bị từ chối do vi phạm an toàn hoặc phân quyền."
+        )
+        summary = refusal_reason if "từ chối" in refusal_reason.lower() else f"Yêu cầu bị từ chối: {refusal_reason}"
         answer = Answer(
-            summary=f"Yêu cầu bị từ chối: {refusal_reason}",
+            summary=summary,
             figures=[],
             explanation=None,
             trend=None,
@@ -204,33 +368,14 @@ def run_synthesizer(
             confidence=0.0,
             warnings=warnings,
             request_id=request_id,
+            response_mode="abstention",
+            suggested_questions=_get_suggested_questions_for_role(role),
         )
         return answer, warnings
 
-    # Case 2: Alert intent
+    # Case 2: Alert intent -> alert_triage
     if intent == "alert":
-        alerts = state.get("alerts") or []
-        if not alerts:
-            summary = "Hiện tại không ghi nhận cảnh báo nào chưa được xử lý trên hệ thống."
-        else:
-            alert_lines = [
-                f"- [{a.get('severity', 'canh_bao').upper()}] {a.get('message', '')} "
-                f"(KPI: {a.get('kpi_key', 'N/A')}, Giá trị: {a.get('value', 'N/A')}, Ngưỡng: {a.get('threshold', 'N/A')})"
-                for a in alerts
-            ]
-            summary = f"Hệ thống ghi nhận {len(alerts)} cảnh báo chưa xử lý:\n" + "\n".join(alert_lines)
-        answer = Answer(
-            summary=summary,
-            figures=[],
-            explanation=None,
-            trend=None,
-            advice=[],
-            sql=None,
-            sources=[],
-            confidence=0.90,
-            warnings=warnings,
-            request_id=request_id,
-        )
+        answer = _build_alert_triage_answer(state=state, request_id=request_id, warnings=warnings)
         return answer, warnings
 
     # Step 1: Collect valid query IDs from execution logs
@@ -367,6 +512,8 @@ def run_synthesizer(
             summary_core = f"Theo số liệu từ hệ thống ({cutoff_notice}), " + ", ".join(row_text_items) + "."
         elif rag_state.get("answer_text"):
             summary_core = rag_state["answer_text"]
+        elif state.get("response_mode") == "abstention" and errors:
+            summary_core = _format_abstention_reason(errors)
         else:
             summary_core = "Không có số liệu phù hợp với truy vấn."
 
@@ -422,6 +569,17 @@ def run_synthesizer(
         )
     )
 
+    if len(table_rows) > 1:
+        response_mode: ResponseMode = "ranking_table"
+    else:
+        response_mode = state.get("response_mode") or "kpi_deep_dive"
+
+    suggested_questions = (
+        _get_suggested_questions_for_role(role)
+        if response_mode == "abstention"
+        else []
+    )
+
     answer = Answer(
         summary=summary,
         figures=verified_figures,
@@ -434,6 +592,8 @@ def run_synthesizer(
         confidence=confidence,
         warnings=all_warnings,
         request_id=request_id,
+        response_mode=response_mode,
+        suggested_questions=suggested_questions,
     )
 
     return answer, all_warnings
@@ -457,6 +617,7 @@ def create_synthesize_node(
             "trace": [
                 {
                     "node": "synthesize",
+                    "response_mode": answer.response_mode,
                     "confidence": answer.confidence,
                     "figures_count": len(answer.figures),
                     "sources_count": len(answer.sources),
@@ -470,15 +631,18 @@ def create_synthesize_node(
 def create_clarify_node(
     settings: Settings | None = None,
 ) -> Callable[[ChatState], dict[str, Any]]:
-    """Create a LangGraph node function for clarify when data is missing or confidence is low."""
+    """Create a LangGraph node function for clarify/abstention when data is missing or confidence is low."""
 
     def clarify_node(state: ChatState) -> dict[str, Any]:
         errors = state.get("errors") or []
         warnings = list(dict.fromkeys(state.get("warnings") or []))
-        reason = " / ".join(errors) if errors else "Yêu cầu cần làm rõ thêm thông tin hoặc không tìm thấy nguồn dữ liệu phù hợp."
+        user = state.get("user") or {}
+        role = user.get("role", "ceo")
+        reason = _format_abstention_reason(errors)
+        suggested_questions = _get_suggested_questions_for_role(role)
 
         answer = Answer(
-            summary=f"Cần làm rõ thông tin: {reason}",
+            summary=reason,
             figures=[],
             explanation=None,
             trend=None,
@@ -488,12 +652,14 @@ def create_clarify_node(
             confidence=0.0,
             warnings=warnings,
             request_id=state.get("request_id") or "req-clarify",
+            response_mode="abstention",
+            suggested_questions=suggested_questions,
         )
 
         return {
             "answer": answer.model_dump(),
             "needs_clarification": True,
-            "trace": [{"node": "clarify", "reason": reason}],
+            "trace": [{"node": "clarify", "response_mode": "abstention", "reason": reason}],
         }
 
     return clarify_node
